@@ -158,6 +158,23 @@ async function resolveLinkForForm(rawUrl) {
     }
   }
   if (items.length === 0) {
+    // 3PO indexes the UMA oracle, so an empty result for a link Gamma DOES
+    // know usually means the market has no on-chain UMA question yet
+    // (Gamma shows it with ready/funded false and no questionID) — nothing
+    // can be proposed until Polymarket initializes it on the adapter.
+    try {
+      const knownOnGamma =
+        (parsed.eventSlug && (await fetchEventBySlug(parsed.eventSlug))) ||
+        (parsed.marketSlug && (await fetchMarketBySlug(parsed.marketSlug)));
+      if (knownOnGamma) {
+        return {
+          error:
+            "⏳ This market exists on Polymarket but **isn't initialized on UMA's oracle yet** — there is no on-chain question to propose. Requests will work once Polymarket funds it on the UMA adapter (usually closer to resolution time). Try again later.",
+        };
+      }
+    } catch {
+      /* fall through to the generic message */
+    }
     return { error: "Market not found. Please check the link." };
   }
 
