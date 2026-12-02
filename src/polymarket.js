@@ -158,10 +158,13 @@ async function resolveLinkForForm(rawUrl) {
     }
   }
   if (items.length === 0) {
-    // 3PO indexes the UMA oracle, so an empty result for a link Gamma DOES
-    // know usually means the market has no on-chain UMA question yet
-    // (Gamma shows it with ready/funded false and no questionID) — nothing
-    // can be proposed until Polymarket initializes it on the adapter.
+    // A link Gamma DOES know but 3PO doesn't means the market exists but is
+    // invisible to our oracle indexer: either not initialized on the UMA
+    // adapter yet, or (seen Dec 2026) on a NEW Polymarket adapter that 3PO
+    // doesn't cover — e.g. requester 0x53703dd6129d723066b6362510e5ae2fe
+    // cd48218 on the Managed OO V2, whose markets ARE live on the UMA
+    // explorer while Gamma shows no questionID. Either way the bot cannot
+    // track it, so the request is rejected with an honest explanation.
     try {
       const knownOnGamma =
         (parsed.eventSlug && (await fetchEventBySlug(parsed.eventSlug))) ||
@@ -169,7 +172,7 @@ async function resolveLinkForForm(rawUrl) {
       if (knownOnGamma) {
         return {
           error:
-            "⏳ This market exists on Polymarket but **isn't initialized on UMA's oracle yet** — there is no on-chain question to propose. Requests will work once Polymarket funds it on the UMA adapter (usually closer to resolution time). Try again later.",
+            "⏳ This market exists on Polymarket but **isn't visible on UMA's market index (3PO) yet** — usually because it's very new or on an integration the index doesn't cover yet. The bot can't track it until it's indexed, so it can't be requested for now. Please try again later.",
         };
       }
     } catch {
