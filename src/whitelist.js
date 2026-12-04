@@ -154,39 +154,34 @@ async function sendChunked(channel, lines) {
   if (buffer) await channel.send({ content: buffer, allowedMentions: { parse: ["users"] } });
 }
 
-// Pings qualified, not-yet-whitelisted users in #proposal-requests so the
-// missing wallets arrive before the cut on the 3rd. Used by the automatic
-// monthly reminder AND the dashboard's "Send Discord reminder" button.
+// Pings ONLY the qualified, not-yet-whitelisted users who have NOT saved a
+// wallet yet — users with a wallet on file need nothing from this message.
+// Used by the automatic monthly reminder AND the dashboard's button.
 async function sendWalletReminder(client) {
   const batch = await getWhitelistBatch();
-  const pending = [...batch.ready, ...batch.missingWallet];
-  if (pending.length === 0) {
-    return { sent: false, pendingCount: 0, readyCount: 0, missingCount: 0 };
+  if (batch.missingWallet.length === 0) {
+    return { sent: false, pendingCount: 0, missingCount: 0 };
   }
   const channel = await client.channels.fetch(PROPOSAL_REQUESTS_CHANNEL_ID).catch(() => null);
   if (!channel) throw new Error("#proposal-requests channel not accessible");
 
   const lines = [
     `📋 **Monthly proposer-whitelist review** — the cut is on the **3rd**.`,
-    `These requesters currently meet the criteria (**${QUALIFY_MIN_SETTLED}+ correct settles** with **≥${Math.round(QUALIFY_MIN_ACCURACY * 100)}% accuracy**, rolling 6 months):`,
+    `You meet the criteria (**${QUALIFY_MIN_SETTLED}+ correct settles** with **≥${Math.round(QUALIFY_MIN_ACCURACY * 100)}% accuracy**, rolling 6 months) but we don't have your wallet yet:`,
     "",
   ];
-  for (const r of batch.ready) {
-    lines.push(`✅ <@${r.userId}> — wallet on file`);
-  }
   for (const r of batch.missingWallet) {
-    lines.push(`⚠️ <@${r.userId}> — **no wallet yet**`);
+    lines.push(`⚠️ <@${r.userId}>`);
   }
   lines.push("");
   lines.push(
-    `Missing yours? Save it with **/mywallet** or the 💳 **My wallet** button in <#${PROPOSAL_BOT_CHANNEL_ID}> before the 3rd to be included in this month's batch.`,
+    `Save it with **/mywallet** or the 💳 **My wallet** button in <#${PROPOSAL_BOT_CHANNEL_ID}> before the 3rd to be included in this month's batch.`,
   );
   await sendChunked(channel, lines);
-  console.log(`${logPrefix} Wallet reminder sent (${pending.length} pending user(s)).`);
+  console.log(`${logPrefix} Wallet reminder sent (${batch.missingWallet.length} user(s) missing a wallet).`);
   return {
     sent: true,
-    pendingCount: pending.length,
-    readyCount: batch.ready.length,
+    pendingCount: batch.missingWallet.length,
     missingCount: batch.missingWallet.length,
   };
 }
@@ -200,7 +195,7 @@ async function maybeMonthlyReminder(client, settings) {
   await db.setSetting("whitelist_reminder_month", monthKey); // set first — never double-ping
   const result = await sendWalletReminder(client);
   if (!result.sent) {
-    console.log(`${logPrefix} Monthly reminder: no qualified users pending whitelisting.`);
+    console.log(`${logPrefix} Monthly reminder: every qualified user already has a wallet on file.`);
   }
 }
 

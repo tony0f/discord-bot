@@ -62,8 +62,16 @@ function WhitelistBatch({ flash, onSynced }) {
   };
 
   const remind = async () => {
-    const pending = batch.ready.length + batch.missingWallet.length;
-    if (!window.confirm(`Post the wallet reminder in #proposal-requests now? It pings ${pending} user(s).`)) {
+    const missing = batch.missingWallet.length;
+    if (missing === 0) {
+      flash("Nothing to send: every qualified user already has a wallet on file.");
+      return;
+    }
+    if (
+      !window.confirm(
+        `Post the wallet reminder in #proposal-requests now? It pings only the ${missing} user(s) missing a wallet.`,
+      )
+    ) {
       return;
     }
     setReminding(true);
@@ -71,8 +79,8 @@ function WhitelistBatch({ flash, onSynced }) {
       const d = await api.whitelistRemind();
       flash(
         d.sent
-          ? `Reminder posted — pinged ${d.pendingCount} user(s) (${d.missingCount} missing a wallet).`
-          : "Nothing to send: no qualified users pending whitelisting.",
+          ? `Reminder posted — pinged ${d.missingCount} user(s) missing a wallet.`
+          : "Nothing to send: every qualified user already has a wallet on file.",
       );
     } catch (e) {
       flash(`Reminder failed: ${e.message}`);
