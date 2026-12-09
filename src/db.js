@@ -140,6 +140,62 @@ async function createSchema() {
     ON CONFLICT (request_id, reporter_id) DO NOTHING;
   `);
 
+  // Proposer-alerts tracker: one row per #proposal-alerts message with
+  // explorer.uma.xyz links…
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS proposer_alerts (
+      id SERIAL PRIMARY KEY,
+      message_id TEXT UNIQUE NOT NULL,
+      channel_id TEXT NOT NULL,
+      author_id TEXT,
+      author_name TEXT,
+      content TEXT,
+      sent_at TIMESTAMPTZ NOT NULL,
+      links JSONB NOT NULL DEFAULT '[]',
+      resolve_error TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `);
+  // …and one row per oracle request ROUND that was open for proposal when the
+  // alert went out. Lifecycle fields are refreshed until settled.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS alert_requests (
+      id SERIAL PRIMARY KEY,
+      alert_id INTEGER NOT NULL REFERENCES proposer_alerts(id) ON DELETE CASCADE,
+      question_id TEXT,
+      request_timestamp BIGINT NOT NULL,
+      pm2_request_id TEXT,
+      requester TEXT,
+      title TEXT,
+      market_slug TEXT,
+      event_slug TEXT,
+      tags JSONB,
+      oracle_type TEXT,
+      creation_source TEXT,
+      reward_amount NUMERIC,
+      reward_symbol TEXT,
+      bond_amount NUMERIC,
+      end_date TIMESTAMPTZ,
+      request_time TIMESTAMPTZ,
+      proposal_time TIMESTAMPTZ,
+      dispute_time TIMESTAMPTZ,
+      settlement_time TIMESTAMPTZ,
+      oracle_status TEXT,
+      proposed_price TEXT,
+      settled_price TEXT,
+      last_checked TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (alert_id, question_id, request_timestamp)
+    );
+  `);
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_alert_requests_alert ON alert_requests (alert_id);`,
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_alert_requests_unsettled
+     ON alert_requests (last_checked) WHERE settlement_time IS NULL;`,
+  );
+
   // Only one active (pending/proposed) request per market — first come, first served
   await pool.query(`
     CREATE UNIQUE INDEX IF NOT EXISTS uniq_active_market

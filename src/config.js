@@ -45,6 +45,15 @@ module.exports = {
     dashboard_message_id: "",
   },
 
+  // Proposer-alerts tracker: #proposal-alerts messages with explorer.uma.xyz
+  // links are recorded and followed through proposal/settlement via the
+  // oracle API (explorer.uma.xyz's backend)
+  PROPOSAL_ALERTS_CHANNEL_ID:
+    process.env.PROPOSAL_ALERTS_CHANNEL_ID || "1408117431611691078",
+  ORACLE_API_BASE: process.env.ORACLE_API_BASE || "https://oracle.api.otb.uma.xyz",
+  // One-time history backfill window start (ISO date, UTC)
+  ALERTS_BACKFILL_SINCE: process.env.ALERTS_BACKFILL_SINCE || "2026-09-01",
+
   // Whitelist qualification thresholds (mirror of the official rules)
   QUALIFY_MIN_SETTLED: 5,
   QUALIFY_MIN_ACCURACY: 0.95,

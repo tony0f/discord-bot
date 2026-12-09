@@ -6,6 +6,7 @@ const cookieParser = require("cookie-parser");
 const db = require("./db");
 const pr = require("./proposalRequests");
 const wl = require("./whitelist");
+const alertTracker = require("./alertTracker");
 const { registerDiscordProxy } = require("./discordProxy");
 
 
@@ -378,6 +379,22 @@ function start(client) {
   app.post("/api/whitelist/remind", requireAuth, async (req, res, next) => {
     try {
       res.json(await wl.sendWalletReminder(client));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Proposer-alerts tracker: alert list (with per-request lifecycle) + stats.
+  app.get("/api/alerts", requireAuth, async (req, res, next) => {
+    try {
+      res.json({ alerts: await alertTracker.listAlerts({}) });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/alerts/stats", requireAuth, async (req, res, next) => {
+    try {
+      res.json(await alertTracker.getStats());
     } catch (err) {
       next(err);
     }

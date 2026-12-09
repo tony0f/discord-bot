@@ -1,17 +1,19 @@
 import { useEffect, useState } from "react";
 import { BrowserRouter, Routes, Route, NavLink, Navigate } from "react-router-dom";
-import { LayoutDashboard, ListChecks, Trophy, Settings2, LogOut, Loader2 } from "lucide-react";
+import { LayoutDashboard, ListChecks, Trophy, Megaphone, Settings2, LogOut, Loader2 } from "lucide-react";
 import { api } from "./api.js";
 import Login from "./pages/Login.jsx";
 import Overview from "./pages/Overview.jsx";
 import Requests from "./pages/Requests.jsx";
 import Leaderboard from "./pages/Leaderboard.jsx";
+import Alerts from "./pages/Alerts.jsx";
 import Settings from "./pages/Settings.jsx";
 
 const NAV = [
   { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
   { to: "/requests", label: "Requests", icon: ListChecks },
   { to: "/leaderboard", label: "Leaderboard", icon: Trophy },
+  { to: "/alerts", label: "Alerts", icon: Megaphone },
   { to: "/settings", label: "Settings", icon: Settings2 },
 ];
 
@@ -116,6 +118,7 @@ export default function App() {
           <Route path="/" element={<Overview />} />
           <Route path="/requests" element={<Requests />} />
           <Route path="/leaderboard" element={<Leaderboard />} />
+          <Route path="/alerts" element={<Alerts />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

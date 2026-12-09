@@ -6,6 +6,7 @@ const { buildRequestEmbed, buildDashboardEmbed } = require("./embeds");
 const { PROPOSAL_REQUESTS_CHANNEL_ID } = require("./config");
 const onchain = require("./onchain");
 const wl = require("./whitelist");
+const alertTracker = require("./alertTracker");
 
 let isCycleRunning = false;
 const logPrefix = "[PR Watcher]";
@@ -491,6 +492,9 @@ async function runCycle(client) {
     // 3. Whitelist chores (daily on-chain sync, monthly wallet reminder —
     //    each self-dedupes via settings, so per-cycle calls are cheap).
     await wl.runScheduledTasks(client);
+
+    // 3b. Proposer-alerts tracker (one-time backfill + lifecycle refresher).
+    await alertTracker.runScheduledTasks(client);
 
     // 4. Refresh the live board.
     await refreshDashboard(client);

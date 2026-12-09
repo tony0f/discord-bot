@@ -36,6 +36,8 @@ export const api = {
   whitelistRemind: () => request("/api/whitelist/remind", { method: "POST" }),
   updateUserFlags: (userId, updates) =>
     request(`/api/users/${userId}/flags`, { method: "PUT", body: updates }),
+  alerts: () => request("/api/alerts"),
+  alertStats: () => request("/api/alerts/stats"),
   settings: () => request("/api/settings"),
   saveSettings: (updates) => request("/api/settings", { method: "PUT", body: updates }),
 };

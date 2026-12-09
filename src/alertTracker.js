@@ -1,0 +1,555 @@
+// Proposer-alerts tracker. The RL team posts alerts in #proposal-alerts with
+// explorer.uma.xyz/requests links (a query: ?q=<slug or title>, or tag/date
+// filters). This module records each alert, resolves its links against the
+// oracle API (the explorer's backend) into the concrete request ROUNDS that
+// were open for proposal at alert time, and follows each round until it is
+// proposed/settled — so the dashboard can show whether alerts get acted on,
+// how fast, and how the reward relates to that.
+//
+// Alert→request semantics: a round counts for an alert when, at the moment
+// the alert was sent, the round existed (request_time <= sent_at) and was not
+// yet proposed or settled. Rounds already proposed when the alert went out
+// did not need the alert and are excluded. Because resolution replays the
+// link's query with status=all plus those time filters, live capture and the
+// one-time history backfill share one code path.
+const db = require("./db");
+const oracle = require("./oracleApi");
+const {
+  PROPOSAL_ALERTS_CHANNEL_ID,
+  VERIFIERS_ALERTS_CHANNEL_ID,
+  ALERTS_BACKFILL_SINCE,
+} = require("./config");
+
+const logPrefix = "[Alerts]";
+const LINK_RE = /https?:\/\/explorer\.uma\.xyz\/requests\?[^\s)>\]]+/g;
+
+// Explorer query params forwarded verbatim to the oracle API (same names).
+// status is NOT forwarded: we always query status=all and reconstruct
+// "open at alert time" ourselves, which also works months later.
+const SCALAR_PARAMS = [
+  "q",
+  "proposer",
+  "disputer",
+  "tags_any",
+  "integrations",
+  "integration_mode",
+  "creation_sources",
+  "oracle_types",
+  "sports_market_types",
+  "date_field",
+  "date_start",
+  "date_end",
+  "end_date_start",
+  "end_date_end",
+  "bond_min",
+  "bond_max",
+  "reward_min",
+  "reward_max",
+  "liveness_min",
+  "liveness_max",
+];
+const ARRAY_PARAMS = ["tags_any_exact", "tags_exclude_exact"];
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function parseAlertLinks(content) {
+  const links = [];
+  const seen = new Set();
+  for (const match of (content || "").matchAll(LINK_RE)) {
+    const url = match[0].replace(/[),.\]]+$/, "");
+    if (seen.has(url)) continue;
+    seen.add(url);
+    let params;
+    try {
+      params = new URL(url).searchParams;
+    } catch {
+      continue;
+    }
+    const query = {};
+    for (const key of SCALAR_PARAMS) {
+      const value = params.get(key);
+      if (value) query[key] = value;
+    }
+    for (const key of ARRAY_PARAMS) {
+      const values = params.getAll(key);
+      if (values.length > 0) query[key] = values;
+    }
+    links.push({ url, query, status: params.get("status") || "" });
+  }
+  return links;
+}
+
+// Replays a link's query and returns the rounds open for proposal at sentAt.
+async function resolveLink(link, sentAt) {
+  const { rows, truncated } = await oracle.listAllRequests({
+    ...link.query,
+    status: "all",
+    include_polymarket_v2: "true",
+  });
+  const t = sentAt.getTime();
+  const matched = rows.filter((row) => {
+    const requested = row.request_time ? Date.parse(row.request_time) : NaN;
+    if (!(requested <= t)) return false; // round didn't exist yet
+    if (row.proposal_time && Date.parse(row.proposal_time) < t) return false; // already proposed
+    if (row.settlement_time && Date.parse(row.settlement_time) < t) return false; // already done
+    return true;
+  });
+  return { matched, truncated, scanned: rows.length };
+}
+
+async function upsertAlertRequest(alertId, row) {
+  await db.query(
+    `INSERT INTO alert_requests (
+       alert_id, question_id, request_timestamp, pm2_request_id, requester,
+       title, market_slug, event_slug, tags, oracle_type, creation_source,
+       reward_amount, reward_symbol, bond_amount, end_date,
+       request_time, proposal_time, dispute_time, settlement_time,
+       oracle_status, proposed_price, settled_price, last_checked
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22, now())
+     ON CONFLICT (alert_id, question_id, request_timestamp) DO UPDATE SET
+       proposal_time = EXCLUDED.proposal_time,
+       dispute_time = EXCLUDED.dispute_time,
+       settlement_time = EXCLUDED.settlement_time,
+       oracle_status = EXCLUDED.oracle_status,
+       proposed_price = EXCLUDED.proposed_price,
+       settled_price = EXCLUDED.settled_price,
+       last_checked = now()`,
+    [
+      alertId,
+      row.question_id || row.polymarket_v2_request_id,
+      row.request_timestamp,
+      row.polymarket_v2_request_id || null,
+      row.requester || null,
+      row.title || null,
+      row.market_slug || null,
+      row.event_slug || null,
+      JSON.stringify(row.tags || []),
+      row.oracle_type || null,
+      row.creation_source || null,
+      row.reward?.display_amount ?? null,
+      row.reward?.symbol ?? null,
+      row.bond?.display_amount ?? null,
+      row.end_date || null,
+      row.request_time || null,
+      row.proposal_time || null,
+      row.dispute_time || null,
+      row.settlement_time || null,
+      row.status || null,
+      row.proposed_price ?? null,
+      row.settled_price ?? null,
+    ],
+  );
+}
+
+// Records one alert message and resolves its links. Idempotent by message id
+// (re-processing an already-recorded message is a no-op), so the backfill can
+// be re-run safely and the live listener can't double-insert.
+async function recordAlert({ messageId, channelId, authorId, authorName, content, sentAt }) {
+  const links = parseAlertLinks(content);
+  if (links.length === 0) return null;
+
+  const inserted = await db.query(
+    `INSERT INTO proposer_alerts (message_id, channel_id, author_id, author_name, content, sent_at, links)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
+     ON CONFLICT (message_id) DO NOTHING
+     RETURNING id`,
+    [
+      messageId,
+      channelId,
+      authorId || null,
+      authorName || null,
+      (content || "").slice(0, 2000),
+      sentAt,
+      JSON.stringify(links.map((l) => ({ url: l.url, status: l.status }))),
+    ],
+  );
+  if (inserted.rows.length === 0) return null; // already recorded
+  const alertId = inserted.rows[0].id;
+
+  let requestCount = 0;
+  const errors = [];
+  for (const link of links) {
+    try {
+      const { matched, truncated } = await resolveLink(link, sentAt);
+      if (truncated) errors.push(`query too broad (truncated): ${link.url}`);
+      for (const row of matched) {
+        await upsertAlertRequest(alertId, row);
+        requestCount++;
+      }
+    } catch (err) {
+      errors.push(`${err.message}: ${link.url}`);
+    }
+    await sleep(150);
+  }
+  if (errors.length > 0) {
+    await db.query(`UPDATE proposer_alerts SET resolve_error = $2 WHERE id = $1`, [
+      alertId,
+      errors.join(" | ").slice(0, 1000),
+    ]);
+  }
+  console.log(
+    `${logPrefix} Recorded alert ${messageId} by ${authorName}: ${links.length} link(s) → ${requestCount} open request(s)` +
+      (errors.length ? ` (${errors.length} error(s))` : ""),
+  );
+  return { alertId, requestCount, errors };
+}
+
+// Live listener wired to messageCreate: capture alerts the moment they land.
+async function handleMessage(client, message) {
+  if (!db.isEnabled()) return;
+  if (message.channelId !== PROPOSAL_ALERTS_CHANNEL_ID) return;
+  if (message.author?.id === client.user?.id) return;
+  const result = await recordAlert({
+    messageId: message.id,
+    channelId: message.channelId,
+    authorId: message.author?.id,
+    authorName: message.author?.username,
+    content: message.content,
+    sentAt: new Date(message.createdTimestamp),
+  });
+  if (result && result.requestCount > 0) {
+    // Subtle confirmation that the alert was captured; ignore if the bot
+    // lacks Add Reactions in the channel.
+    await message.react("📊").catch(() => {});
+  }
+}
+
+// Refreshes unsettled tracked rounds (proposal/dispute/settlement times,
+// status, prices) via the per-round detail endpoint. Called once per watcher
+// cycle; works through the backlog oldest-checked first.
+async function refreshPending({ limit = 40 } = {}) {
+  if (!db.isEnabled()) return 0;
+  const { rows } = await db.query(
+    `SELECT id, question_id, request_timestamp, pm2_request_id, requester
+     FROM alert_requests
+     WHERE settlement_time IS NULL
+       AND oracle_status IS DISTINCT FROM 'not_found'
+     ORDER BY last_checked ASC NULLS FIRST
+     LIMIT $1`,
+    [limit],
+  );
+  let updated = 0;
+  for (const row of rows) {
+    try {
+      const detail = await oracle.getRequestDetail({
+        questionId: row.question_id,
+        requestTimestamp: row.request_timestamp,
+        requester: row.requester,
+        pm2RequestId: row.pm2_request_id,
+      });
+      await db.query(
+        `UPDATE alert_requests SET
+           proposal_time = $2, dispute_time = $3, settlement_time = $4,
+           oracle_status = $5, proposed_price = $6, settled_price = $7,
+           reward_amount = COALESCE($8, reward_amount),
+           reward_symbol = COALESCE($9, reward_symbol),
+           last_checked = now()
+         WHERE id = $1`,
+        [
+          row.id,
+          detail.proposal_time || null,
+          detail.dispute_time || null,
+          detail.settlement_time || null,
+          detail.status || null,
+          detail.proposed_price ?? null,
+          detail.settled_price ?? null,
+          detail.reward?.display_amount ?? detail.reward_display?.display_amount ?? null,
+          detail.reward?.symbol ?? detail.reward_display?.symbol ?? null,
+        ],
+      );
+      updated++;
+    } catch (err) {
+      if (err.status === 404) {
+        await db.query(
+          `UPDATE alert_requests SET oracle_status = 'not_found', last_checked = now() WHERE id = $1`,
+          [row.id],
+        );
+      } else {
+        console.warn(`${logPrefix} Refresh failed for row ${row.id}:`, err.message);
+        await db.query(`UPDATE alert_requests SET last_checked = now() WHERE id = $1`, [row.id]);
+      }
+    }
+    await sleep(200);
+  }
+  return updated;
+}
+
+// One-time history backfill: walks #proposal-alerts back to
+// ALERTS_BACKFILL_SINCE and records every alert message. Settings-deduped.
+async function backfillHistory(client) {
+  const channel = await client.channels.fetch(PROPOSAL_ALERTS_CHANNEL_ID).catch(() => null);
+  if (!channel) throw new Error("#proposal-alerts channel not accessible");
+  const sinceMs = Date.parse(`${ALERTS_BACKFILL_SINCE}T00:00:00Z`);
+
+  const messages = [];
+  let before;
+  for (;;) {
+    const batch = await channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
+    if (batch.size === 0) break;
+    const sorted = [...batch.values()].sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+    let reachedStart = false;
+    for (const m of sorted) {
+      if (m.createdTimestamp < sinceMs) {
+        reachedStart = true;
+        break;
+      }
+      messages.push(m);
+      before = m.id;
+    }
+    if (reachedStart || batch.size < 100) break;
+  }
+  messages.reverse(); // chronological, so alert ids follow time order
+
+  let recorded = 0;
+  let requests = 0;
+  let errors = 0;
+  for (const m of messages) {
+    try {
+      const result = await recordAlert({
+        messageId: m.id,
+        channelId: m.channelId,
+        authorId: m.author?.id,
+        authorName: m.author?.username,
+        content: m.content,
+        sentAt: new Date(m.createdTimestamp),
+      });
+      if (result) {
+        recorded++;
+        requests += result.requestCount;
+        errors += result.errors.length;
+      }
+    } catch (err) {
+      errors++;
+      console.error(`${logPrefix} Backfill failed for message ${m.id}:`, err.message);
+    }
+  }
+
+  const summary =
+    `📊 Proposer-alerts backfill: scanned **${messages.length}** messages since ${ALERTS_BACKFILL_SINCE}, ` +
+    `recorded **${recorded}** alerts covering **${requests}** open requests` +
+    (errors ? ` (${errors} resolution error(s) — see dashboard)` : "") +
+    `. Tracking is live from now on; stats are on the dashboard's Alerts page.`;
+  console.log(`${logPrefix} ${summary}`);
+  try {
+    const alerts = await client.channels.fetch(VERIFIERS_ALERTS_CHANNEL_ID).catch(() => null);
+    if (alerts) await alerts.send({ content: summary });
+  } catch (err) {
+    console.warn(`${logPrefix} Could not announce the backfill:`, err.message);
+  }
+}
+
+// Called once per watcher cycle. The backfill self-dedupes via settings
+// (flag set FIRST, like every other one-time task); the refresher is cheap.
+async function runScheduledTasks(client) {
+  if (!db.isEnabled()) return;
+  const settings = await db.getSettings();
+  if (settings.alerts_backfill_done !== "1") {
+    await db.setSetting("alerts_backfill_done", "1");
+    try {
+      await backfillHistory(client);
+    } catch (err) {
+      console.error(`${logPrefix} Backfill failed:`, err.message);
+      await db.setSetting("alerts_backfill_done", "0"); // retry next cycle
+    }
+  }
+  try {
+    await refreshPending({});
+  } catch (err) {
+    console.error(`${logPrefix} Refresh failed:`, err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard queries
+// ---------------------------------------------------------------------------
+
+function categorize(row) {
+  if (row.proposal_time) return "proposed";
+  if (
+    row.settlement_time ||
+    ["expired", "deleted", "not_found"].includes(row.oracle_status || "")
+  ) {
+    return "closed_unproposed";
+  }
+  return "open";
+}
+
+function minutesBetween(a, b) {
+  return Math.max(0, Math.round((new Date(b) - new Date(a)) / 60000));
+}
+
+function quantile(sortedValues, q) {
+  if (sortedValues.length === 0) return null;
+  const pos = (sortedValues.length - 1) * q;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  const next = sortedValues[base + 1];
+  return next !== undefined
+    ? sortedValues[base] + rest * (next - sortedValues[base])
+    : sortedValues[base];
+}
+
+// Full alert list (newest first) with nested request rows, for the table.
+async function listAlerts({ limit = 300 } = {}) {
+  const alerts = await db.query(
+    `SELECT * FROM proposer_alerts ORDER BY sent_at DESC LIMIT $1`,
+    [limit],
+  );
+  if (alerts.rows.length === 0) return [];
+  const ids = alerts.rows.map((a) => a.id);
+  const requests = await db.query(
+    `SELECT * FROM alert_requests WHERE alert_id = ANY($1) ORDER BY request_time`,
+    [ids],
+  );
+  const byAlert = new Map();
+  for (const r of requests.rows) {
+    if (!byAlert.has(r.alert_id)) byAlert.set(r.alert_id, []);
+    byAlert.get(r.alert_id).push({
+      id: r.id,
+      questionId: r.question_id,
+      requestTimestamp: r.request_timestamp,
+      title: r.title,
+      marketSlug: r.market_slug,
+      eventSlug: r.event_slug,
+      oracleType: r.oracle_type,
+      creationSource: r.creation_source,
+      reward: r.reward_amount === null ? null : parseFloat(r.reward_amount),
+      rewardSymbol: r.reward_symbol,
+      bond: r.bond_amount === null ? null : parseFloat(r.bond_amount),
+      requestTime: r.request_time,
+      proposalTime: r.proposal_time,
+      disputeTime: r.dispute_time,
+      settlementTime: r.settlement_time,
+      oracleStatus: r.oracle_status,
+      category: categorize(r),
+    });
+  }
+  return alerts.rows.map((a) => {
+    const reqs = byAlert.get(a.id) || [];
+    const proposed = reqs.filter((r) => r.category === "proposed");
+    const ttps = proposed
+      .map((r) => minutesBetween(a.sent_at, r.proposalTime))
+      .sort((x, y) => x - y);
+    return {
+      id: a.id,
+      messageId: a.message_id,
+      author: a.author_name,
+      sentAt: a.sent_at,
+      content: a.content,
+      links: a.links,
+      resolveError: a.resolve_error,
+      requests: reqs,
+      requestCount: reqs.length,
+      proposedCount: proposed.length,
+      openCount: reqs.filter((r) => r.category === "open").length,
+      medianMinutesToProposal: quantile(ttps, 0.5),
+    };
+  });
+}
+
+const REWARD_BUCKETS = [
+  { key: "<$1", min: 0, max: 1 },
+  { key: "$1–2", min: 1, max: 2 },
+  { key: "$2–5", min: 2, max: 5 },
+  { key: "$5–10", min: 5, max: 10 },
+  { key: "$10+", min: 10, max: Infinity },
+];
+
+const TTP_BUCKETS = [
+  { key: "<1h", max: 60 },
+  { key: "1–3h", max: 180 },
+  { key: "3–6h", max: 360 },
+  { key: "6–12h", max: 720 },
+  { key: "12–24h", max: 1440 },
+  { key: "1–3d", max: 4320 },
+  { key: ">3d", max: Infinity },
+];
+
+// Aggregate stats for the charts.
+async function getStats() {
+  const { rows } = await db.query(
+    `SELECT ar.*, pa.sent_at, pa.author_name
+     FROM alert_requests ar
+     JOIN proposer_alerts pa ON pa.id = ar.alert_id`,
+  );
+  const alertCount = (await db.query(`SELECT COUNT(*)::int AS n FROM proposer_alerts`)).rows[0].n;
+
+  const ttpMinutes = [];
+  const rewardBuckets = REWARD_BUCKETS.map((b) => ({ bucket: b.key, total: 0, proposed: 0 }));
+  const ttpHistogram = TTP_BUCKETS.map((b) => ({ bucket: b.key, count: 0 }));
+  const weeklyMap = new Map();
+  const totals = { requests: rows.length, proposed: 0, open: 0, closedUnproposed: 0 };
+  const rewardsProposed = [];
+  const rewardsUnproposed = [];
+
+  for (const r of rows) {
+    const category = categorize(r);
+    if (category === "proposed") totals.proposed++;
+    else if (category === "open") totals.open++;
+    else totals.closedUnproposed++;
+
+    const reward = r.reward_amount === null ? null : parseFloat(r.reward_amount);
+    if (reward !== null) {
+      const bucketIndex = REWARD_BUCKETS.findIndex((b) => reward >= b.min && reward < b.max);
+      if (bucketIndex >= 0) {
+        rewardBuckets[bucketIndex].total++;
+        if (category === "proposed") rewardBuckets[bucketIndex].proposed++;
+      }
+      (category === "proposed" ? rewardsProposed : rewardsUnproposed).push(reward);
+    }
+
+    if (category === "proposed") {
+      const minutes = minutesBetween(r.sent_at, r.proposal_time);
+      ttpMinutes.push(minutes);
+      const bucket = TTP_BUCKETS.findIndex((b) => minutes < b.max);
+      if (bucket >= 0) ttpHistogram[bucket].count++;
+    }
+
+    // ISO week bucket (Monday) for the trend chart
+    const d = new Date(r.sent_at);
+    const monday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+    monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
+    const week = monday.toISOString().slice(0, 10);
+    if (!weeklyMap.has(week)) weeklyMap.set(week, { week, proposed: 0, open: 0, closed: 0 });
+    const w = weeklyMap.get(week);
+    if (category === "proposed") w.proposed++;
+    else if (category === "open") w.open++;
+    else w.closed++;
+  }
+
+  ttpMinutes.sort((a, b) => a - b);
+  rewardsProposed.sort((a, b) => a - b);
+  rewardsUnproposed.sort((a, b) => a - b);
+
+  return {
+    totals: { alerts: alertCount, ...totals },
+    timeToProposal: {
+      medianMinutes: quantile(ttpMinutes, 0.5),
+      p25Minutes: quantile(ttpMinutes, 0.25),
+      p75Minutes: quantile(ttpMinutes, 0.75),
+      histogram: ttpHistogram,
+    },
+    rewardBuckets: rewardBuckets.map((b) => ({
+      ...b,
+      rate: b.total > 0 ? b.proposed / b.total : null,
+    })),
+    rewards: {
+      medianProposed: quantile(rewardsProposed, 0.5),
+      medianUnproposed: quantile(rewardsUnproposed, 0.5),
+    },
+    weekly: [...weeklyMap.values()].sort((a, b) => a.week.localeCompare(b.week)),
+  };
+}
+
+module.exports = {
+  parseAlertLinks,
+  resolveLink,
+  recordAlert,
+  handleMessage,
+  refreshPending,
+  runScheduledTasks,
+  listAlerts,
+  getStats,
+};

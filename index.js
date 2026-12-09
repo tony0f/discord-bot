@@ -4,6 +4,7 @@ const db = require("./src/db");
 const disputeMonitor = require("./src/disputeMonitor");
 const watcher = require("./src/watcher");
 const ticketKeeper = require("./src/ticketKeeper");
+const alertTracker = require("./src/alertTracker");
 const webServer = require("./src/webServer");
 const { handleInteraction, ensureWelcomeMessage, keepWelcomeLast } = require("./src/interactions");
 
@@ -22,6 +23,9 @@ client.on("messageCreate", (message) => {
   });
   keepWelcomeLast(client, message).catch((err) => {
     console.error("[PR] Welcome repost error:", err);
+  });
+  alertTracker.handleMessage(client, message).catch((err) => {
+    console.error("[Alerts] Unhandled error:", err);
   });
 });
 
