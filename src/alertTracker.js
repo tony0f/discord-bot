@@ -672,9 +672,11 @@ async function listAlerts({ limit = 300 } = {}) {
     const ttps = proposed
       .map((r) => minutesBetween(a.sent_at, r.proposalTime))
       .sort((x, y) => x - y);
-    const rewards = reqs.map((r) => r.reward).filter((v) => v !== null);
+    const rewards = [...new Set(reqs.map((r) => r.reward).filter((v) => v !== null))].sort(
+      (x, y) => x - y,
+    );
     return {
-      avgReward: rewards.length > 0 ? rewards.reduce((s, v) => s + v, 0) / rewards.length : null,
+      rewards, // distinct reward values, ascending (brackets share a reward)
       rewardSymbol: reqs.find((r) => r.rewardSymbol)?.rewardSymbol || null,
       id: a.id,
       messageId: a.message_id,

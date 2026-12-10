@@ -156,9 +156,9 @@ function AlertRow({ alert, onDeleted }) {
         </td>
         <td
           className="px-3 py-2.5 text-center font-mono tabular-nums"
-          title={alert.rewardSymbol ? `average per request, ${alert.rewardSymbol}` : undefined}
+          title={alert.rewardSymbol || undefined}
         >
-          {fmtMoney(alert.avgReward)}
+          {(alert.rewards || []).length > 0 ? alert.rewards.map(fmtMoney).join(" - ") : "—"}
         </td>
         <td className="px-3 py-2.5 text-center font-mono tabular-nums">
           {fmtDuration(alert.medianMinutesToProposal)}
