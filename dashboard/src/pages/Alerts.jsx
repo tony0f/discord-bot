@@ -39,6 +39,15 @@ const NAME_MAP = {
 };
 const displayName = (username) => NAME_MAP[username] || username || "—";
 
+// Reward-vs-speed segments, ordered fast → never (colors by meaning:
+// green = acted on fast, blue = same day, gray = slow, amber = still waiting)
+const SPEED_SEGMENTS = [
+  { pct: "pctFast", count: "fast", label: "Proposed <1h", color: "var(--color-s-correct)" },
+  { pct: "pctSameDay", count: "sameDay", label: "1–24h", color: "var(--color-s-proposed)" },
+  { pct: "pctSlow", count: "slow", label: ">1 day", color: "var(--color-s-neutral)" },
+  { pct: "pctUnproposed", count: "unproposed", label: "Not proposed", color: "var(--color-s-pending)" },
+];
+
 // Human label for an explorer link: its q= text, or its tag filter
 function linkLabel(url) {
   try {
@@ -527,6 +536,28 @@ export default function Alerts() {
     total: b.total,
   }));
 
+  // Reward vs speed: 100%-stacked share of each reward bucket by how fast it
+  // was proposed (or not at all)
+  const speedData = (stats.speedByReward || [])
+    .map((b) => {
+      const total = b.fast + b.sameDay + b.slow + b.unproposed;
+      const pct = (n) => (total > 0 ? (n / total) * 100 : 0);
+      return {
+        bucket: b.bucket,
+        total,
+        fast: b.fast,
+        sameDay: b.sameDay,
+        slow: b.slow,
+        unproposed: b.unproposed,
+        pctFast: pct(b.fast),
+        pctSameDay: pct(b.sameDay),
+        pctSlow: pct(b.slow),
+        pctUnproposed: pct(b.unproposed),
+        medianMinutes: b.medianMinutes,
+      };
+    })
+    .filter((b) => b.total > 0);
+
   return (
     <div className="space-y-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
@@ -679,6 +710,88 @@ export default function Alerts() {
           )}
         </Card>
       </div>
+
+      <Card
+        title="Does a bigger reward get proposed faster?"
+        subtitle="Each bar is one reward range — how its alerted requests split by time to proposal"
+      >
+        {speedData.length === 0 ? (
+          <EmptyState>No data yet</EmptyState>
+        ) : (
+          <ResponsiveContainer width="100%" height={48 * speedData.length + 64}>
+            <BarChart
+              layout="vertical"
+              data={speedData}
+              margin={{ top: 4, right: 8, left: 8, bottom: 0 }}
+              barCategoryGap="30%"
+            >
+              <CartesianGrid stroke={GRID} horizontal={false} />
+              <XAxis
+                type="number"
+                domain={[0, 100]}
+                unit="%"
+                tick={{ fill: TEXT, fontSize: 11 }}
+                tickLine={false}
+                axisLine={{ stroke: GRID }}
+              />
+              <YAxis
+                type="category"
+                dataKey="bucket"
+                width={52}
+                tick={{ fill: TEXT, fontSize: 12 }}
+                tickLine={false}
+                axisLine={false}
+              />
+              <Tooltip
+                cursor={{ fill: "var(--color-surface-2)" }}
+                content={({ active, payload, label }) => {
+                  if (!active || !payload?.length) return null;
+                  const d = payload[0].payload;
+                  return (
+                    <div className="rounded-lg border border-edge bg-surface-2 px-3 py-2 text-xs shadow-xl">
+                      <p className="mb-1 font-medium text-ink">
+                        {label} · {d.total} requests
+                        {d.medianMinutes !== null && (
+                          <span className="ml-1 font-normal text-ink-3">
+                            (median {fmtDuration(d.medianMinutes)})
+                          </span>
+                        )}
+                      </p>
+                      {SPEED_SEGMENTS.map((s) => (
+                        <p key={s.pct} className="flex items-center gap-2 text-ink-2">
+                          <span className="h-2 w-2 rounded-full" style={{ background: s.color }} aria-hidden />
+                          {s.label}:{" "}
+                          <span className="font-mono font-medium tabular-nums text-ink">
+                            {d[s.count]}
+                          </span>
+                          <span className="text-ink-3">({Math.round(d[s.pct])}%)</span>
+                        </p>
+                      ))}
+                    </div>
+                  );
+                }}
+              />
+              <Legend
+                iconType="circle"
+                iconSize={8}
+                formatter={(v) => <span style={{ color: "var(--color-ink-2)", fontSize: 12 }}>{v}</span>}
+              />
+              {SPEED_SEGMENTS.map((s, i) => (
+                <Bar
+                  key={s.pct}
+                  dataKey={s.pct}
+                  name={s.label}
+                  stackId="speed"
+                  fill={s.color}
+                  stroke="var(--color-surface)"
+                  strokeWidth={1}
+                  radius={i === SPEED_SEGMENTS.length - 1 ? [0, 4, 4, 0] : 0}
+                />
+              ))}
+            </BarChart>
+          </ResponsiveContainer>
+        )}
+      </Card>
 
       <Card title="Alert log" subtitle="Newest first — click a row to see its requests">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

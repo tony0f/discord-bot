@@ -723,6 +723,16 @@ async function getStats() {
 
   const ttpMinutes = [];
   const rewardBuckets = REWARD_BUCKETS.map((b) => ({ bucket: b.key, total: 0, proposed: 0 }));
+  // Reward vs speed: per reward bucket, how fast proposals landed
+  const speedByReward = REWARD_BUCKETS.map((b) => ({
+    bucket: b.key,
+    fast: 0, // proposed < 1h after the alert
+    sameDay: 0, // 1–24h
+    slow: 0, // > 1 day
+    unproposed: 0, // still open or closed without a proposal
+    medianMinutes: null,
+    _ttps: [],
+  }));
   const ttpHistogram = TTP_BUCKETS.map((b) => ({ bucket: b.key, count: 0 }));
   const weeklyMap = new Map();
   const totals = { requests: rows.length, proposed: 0, open: 0, closedUnproposed: 0 };
@@ -741,6 +751,16 @@ async function getStats() {
       if (bucketIndex >= 0) {
         rewardBuckets[bucketIndex].total++;
         if (category === "proposed") rewardBuckets[bucketIndex].proposed++;
+        const sb = speedByReward[bucketIndex];
+        if (category === "proposed") {
+          const minutes = minutesBetween(r.sent_at, r.proposal_time);
+          sb._ttps.push(minutes);
+          if (minutes < 60) sb.fast++;
+          else if (minutes < 1440) sb.sameDay++;
+          else sb.slow++;
+        } else {
+          sb.unproposed++;
+        }
       }
       (category === "proposed" ? rewardsProposed : rewardsUnproposed).push(reward);
     }
@@ -767,6 +787,11 @@ async function getStats() {
   ttpMinutes.sort((a, b) => a - b);
   rewardsProposed.sort((a, b) => a - b);
   rewardsUnproposed.sort((a, b) => a - b);
+  for (const sb of speedByReward) {
+    sb._ttps.sort((a, b) => a - b);
+    sb.medianMinutes = quantile(sb._ttps, 0.5);
+    delete sb._ttps;
+  }
 
   return {
     totals: { alerts: alertCount, ...totals },
@@ -780,6 +805,7 @@ async function getStats() {
       ...b,
       rate: b.total > 0 ? b.proposed / b.total : null,
     })),
+    speedByReward,
     rewards: {
       medianProposed: quantile(rewardsProposed, 0.5),
       medianUnproposed: quantile(rewardsUnproposed, 0.5),
