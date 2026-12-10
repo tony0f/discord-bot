@@ -14,7 +14,8 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
   ],
-  partials: [Partials.Channel, Partials.ThreadMember],
+  // Partials.Message so messageDelete also fires for uncached (old) messages
+  partials: [Partials.Channel, Partials.ThreadMember, Partials.Message],
 });
 
 client.on("messageCreate", (message) => {
@@ -26,6 +27,13 @@ client.on("messageCreate", (message) => {
   });
   alertTracker.handleMessage(client, message).catch((err) => {
     console.error("[Alerts] Unhandled error:", err);
+  });
+});
+
+// Deleting an alert message in #proposal-alerts also drops it from tracking
+client.on("messageDelete", (message) => {
+  alertTracker.handleMessageDelete(message).catch((err) => {
+    console.error("[Alerts] messageDelete error:", err);
   });
 });
 

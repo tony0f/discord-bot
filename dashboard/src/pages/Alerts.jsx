@@ -21,6 +21,8 @@ import {
   Clock,
   Info,
   Megaphone,
+  BellRing,
+  Trash2,
 } from "lucide-react";
 import { api } from "../api.js";
 import { Card, StatTile, EmptyState, ChartTooltip } from "../ui.jsx";
@@ -36,6 +38,20 @@ const NAME_MAP = {
   dashboard: "Dashboard",
 };
 const displayName = (username) => NAME_MAP[username] || username || "—";
+
+// Human label for an explorer link: its q= text, or its tag filter
+function linkLabel(url) {
+  try {
+    const params = new URL(url).searchParams;
+    const q = params.get("q");
+    if (q) return q.length > 36 ? `${q.slice(0, 36)}…` : q;
+    const tags = params.getAll("tags_any_exact");
+    if (tags.length > 0) return `tags: ${tags.join(", ")}`.slice(0, 38);
+    return "filter link";
+  } catch {
+    return "link";
+  }
+}
 
 function InfoTip({ text }) {
   return (
@@ -89,9 +105,20 @@ function CategoryBadge({ category }) {
   );
 }
 
-function AlertRow({ alert }) {
+function AlertRow({ alert, onDeleted }) {
   const [open, setOpen] = useState(false);
   const Icon = open ? ChevronDown : ChevronRight;
+
+  async function remove(e) {
+    e.stopPropagation();
+    if (!window.confirm("Remove this alert and its tracked requests from the stats? (The Discord message is not touched.)")) return;
+    try {
+      await api.deleteAlert(alert.id);
+      onDeleted?.();
+    } catch (err) {
+      window.alert(`Delete failed: ${err.message}`);
+    }
+  }
   return (
     <>
       <tr
@@ -124,19 +151,55 @@ function AlertRow({ alert }) {
         <td className="px-3 py-2.5 text-center font-mono tabular-nums">
           {fmtDuration(alert.medianMinutesToProposal)}
         </td>
-        <td className="px-3 py-2.5 text-ink-3">
+        <td className="max-w-xs px-3 py-2.5 text-ink-3">
           {alert.resolveError ? (
             <span className="inline-flex items-center gap-1 text-s-pending" title={alert.resolveError}>
               <AlertTriangle size={13} aria-hidden /> partial
             </span>
+          ) : (alert.links || []).length === 1 ? (
+            <a
+              href={alert.links[0].url}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="inline-flex max-w-full items-center gap-1 hover:text-primary"
+              title={alert.links[0].url}
+            >
+              <span className="truncate">{linkLabel(alert.links[0].url)}</span>
+              <ExternalLink size={11} className="shrink-0" aria-hidden />
+            </a>
           ) : (
-            `${(alert.links || []).length} link(s)`
+            `${(alert.links || []).length} links`
           )}
         </td>
       </tr>
       {open && (
         <tr className="border-t border-edge bg-surface-2/50">
           <td colSpan={6} className="px-3 py-3">
+            <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1">
+              {(alert.links || []).map((l) => (
+                <a
+                  key={l.url}
+                  href={l.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center gap-1 text-xs text-ink-2 hover:text-primary"
+                  title={l.url}
+                >
+                  <ExternalLink size={11} aria-hidden />
+                  {linkLabel(l.url)}
+                </a>
+              ))}
+              <button
+                onClick={remove}
+                className="ml-auto inline-flex items-center gap-1 text-xs text-ink-3 transition-colors hover:text-s-incorrect"
+                title="Remove this alert from tracking"
+              >
+                <Trash2 size={12} aria-hidden />
+                Delete alert
+              </button>
+            </div>
             {alert.requests.length === 0 ? (
               <p className="text-xs text-ink-3">
                 No requests were open for proposal when this alert was sent
@@ -283,17 +346,25 @@ function SendAlertPanel({ onSent, onClose }) {
   );
 }
 
+// These count ALERTS (table rows), not requests — the donut counts requests.
 const LOG_FILTERS = [
-  { key: "all", label: "All", test: () => true },
-  { key: "open", label: "Still open", test: (a) => a.openCount > 0 },
+  { key: "all", label: "All", hint: "Every recorded alert", test: () => true },
+  {
+    key: "open",
+    label: "Still open",
+    hint: "Alerts with at least one request still open for proposal (counts alerts, not requests)",
+    test: (a) => a.openCount > 0,
+  },
   {
     key: "incomplete",
     label: "Not fully proposed",
+    hint: "Alerts where some requests were never proposed (still open, or closed unproposed)",
     test: (a) => a.requestCount > 0 && a.proposedCount < a.requestCount,
   },
   {
     key: "complete",
     label: "Fully proposed",
+    hint: "Alerts where every request got proposed",
     test: (a) => a.requestCount > 0 && a.proposedCount === a.requestCount,
   },
 ];
@@ -304,12 +375,43 @@ export default function Alerts() {
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("all");
   const [showSend, setShowSend] = useState(false);
+  const [remindBusy, setRemindBusy] = useState(false);
+  const [flash, setFlash] = useState(null);
 
   function load() {
     api.alertStats().then(setStats).catch((e) => setError(e.message));
     api.alerts().then((d) => setAlerts(d.alerts)).catch((e) => setError(e.message));
   }
   useEffect(load, []);
+
+  async function remind() {
+    setRemindBusy(true);
+    setFlash(null);
+    try {
+      const { links } = await api.reminderPreview();
+      if (links.length === 0) {
+        setFlash({ ok: false, text: "Nothing is still open — no reminder needed." });
+        return;
+      }
+      const total = links.reduce((n, l) => n + l.trackedOpen, 0);
+      if (
+        !window.confirm(
+          `Remind @Proposooors in #proposal-alerts about ~${total} still-open request(s) across ${links.length} event link(s)? Counts are re-checked live before sending.`,
+        )
+      ) {
+        return;
+      }
+      const result = await api.sendReminder();
+      setFlash({
+        ok: true,
+        text: `Reminder sent — ${result.total} open request(s) across ${result.sections.length} link(s).`,
+      });
+    } catch (e) {
+      setFlash({ ok: false, text: e.message });
+    } finally {
+      setRemindBusy(false);
+    }
+  }
 
   if (error) return <EmptyState>Failed to load: {error}</EmptyState>;
   if (!stats || !alerts) return <EmptyState>Loading…</EmptyState>;
@@ -341,14 +443,34 @@ export default function Alerts() {
             #proposal-alerts pings vs. what actually got proposed — tracked per request round since Sept 1
           </p>
         </div>
-        <button
-          onClick={() => setShowSend((v) => !v)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 py-1.5 text-sm font-medium text-ink transition-colors hover:bg-surface-2"
-        >
-          <Megaphone size={14} aria-hidden />
-          Send alert
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={remind}
+            disabled={remindBusy}
+            title="Ping @Proposooors again about every request still open for proposal"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 py-1.5 text-sm font-medium text-ink transition-colors hover:bg-surface-2 disabled:opacity-50"
+          >
+            <BellRing size={14} aria-hidden />
+            {remindBusy ? "Sending…" : "Send reminder"}
+          </button>
+          <button
+            onClick={() => setShowSend((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 py-1.5 text-sm font-medium text-ink transition-colors hover:bg-surface-2"
+          >
+            <Megaphone size={14} aria-hidden />
+            Send alert
+          </button>
+        </div>
       </header>
+
+      {flash && (
+        <p
+          className="text-sm"
+          style={{ color: flash.ok ? "var(--color-s-correct)" : "var(--color-s-incorrect)" }}
+        >
+          {flash.text}
+        </p>
+      )}
 
       {showSend && <SendAlertPanel onSent={load} onClose={() => setShowSend(false)} />}
 
@@ -494,6 +616,7 @@ export default function Alerts() {
               <button
                 key={f.key}
                 onClick={() => setFilter(f.key)}
+                title={f.hint}
                 className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
                   active ? "bg-surface text-ink shadow" : "text-ink-3 hover:text-ink"
                 }`}
@@ -522,7 +645,7 @@ export default function Alerts() {
               </thead>
               <tbody>
                 {filteredAlerts.map((a) => (
-                  <AlertRow key={a.id} alert={a} />
+                  <AlertRow key={a.id} alert={a} onDeleted={load} />
                 ))}
               </tbody>
             </table>

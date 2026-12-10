@@ -188,6 +188,10 @@ async function createSchema() {
       UNIQUE (alert_id, question_id, request_timestamp)
     );
   `);
+  // Which of the alert's links captured this round (for reminders + the UI)
+  await pool.query(
+    `ALTER TABLE alert_requests ADD COLUMN IF NOT EXISTS source_link TEXT;`,
+  );
   await pool.query(
     `CREATE INDEX IF NOT EXISTS idx_alert_requests_alert ON alert_requests (alert_id);`,
   );

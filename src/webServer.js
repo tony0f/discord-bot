@@ -400,6 +400,36 @@ function start(client) {
     }
   });
 
+  // Reminder for everything still open: preview (links + tracked counts)…
+  app.get("/api/alerts/reminder", requireAuth, async (req, res, next) => {
+    try {
+      res.json({ links: await alertTracker.getReminderPreview() });
+    } catch (err) {
+      next(err);
+    }
+  });
+  // …and send (re-resolves each link live, posts team-format reminder).
+  app.post("/api/alerts/remind", requireAuth, async (req, res, next) => {
+    try {
+      res.json(await alertTracker.sendReminder(client));
+    } catch (err) {
+      if (/No tracked requests|Nothing is open/.test(err.message || "")) {
+        return res.status(400).json({ error: err.message });
+      }
+      next(err);
+    }
+  });
+
+  // Remove a tracked alert (e.g. a deleted test message); request rows cascade.
+  app.delete("/api/alerts/:id", requireAuth, async (req, res, next) => {
+    try {
+      const deleted = await alertTracker.deleteAlert({ id: Number(req.params.id) });
+      res.json({ deleted });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Send a proposer alert to #proposal-alerts from the dashboard, in the
   // team's usual format (@Proposooors ping + per-link open-request counts).
   app.post("/api/alerts/send", requireAuth, async (req, res, next) => {

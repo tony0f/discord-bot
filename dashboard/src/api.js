@@ -40,6 +40,9 @@ export const api = {
   alertStats: () => request("/api/alerts/stats"),
   sendAlert: (links, note) =>
     request("/api/alerts/send", { method: "POST", body: { links, note } }),
+  reminderPreview: () => request("/api/alerts/reminder"),
+  sendReminder: () => request("/api/alerts/remind", { method: "POST" }),
+  deleteAlert: (id) => request(`/api/alerts/${id}`, { method: "DELETE" }),
   settings: () => request("/api/settings"),
   saveSettings: (updates) => request("/api/settings", { method: "PUT", body: updates }),
 };

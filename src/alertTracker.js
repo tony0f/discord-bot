@@ -100,15 +100,15 @@ async function resolveLink(link, sentAt) {
   return { matched, truncated, scanned: rows.length };
 }
 
-async function upsertAlertRequest(alertId, row) {
+async function upsertAlertRequest(alertId, row, sourceLink) {
   await db.query(
     `INSERT INTO alert_requests (
        alert_id, question_id, request_timestamp, pm2_request_id, requester,
        title, market_slug, event_slug, tags, oracle_type, creation_source,
        reward_amount, reward_symbol, bond_amount, end_date,
        request_time, proposal_time, dispute_time, settlement_time,
-       oracle_status, proposed_price, settled_price, last_checked
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22, now())
+       oracle_status, proposed_price, settled_price, source_link, last_checked
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23, now())
      ON CONFLICT (alert_id, question_id, request_timestamp) DO UPDATE SET
        proposal_time = EXCLUDED.proposal_time,
        dispute_time = EXCLUDED.dispute_time,
@@ -116,6 +116,7 @@ async function upsertAlertRequest(alertId, row) {
        oracle_status = EXCLUDED.oracle_status,
        proposed_price = EXCLUDED.proposed_price,
        settled_price = EXCLUDED.settled_price,
+       source_link = COALESCE(alert_requests.source_link, EXCLUDED.source_link),
        last_checked = now()`,
     [
       alertId,
@@ -140,6 +141,7 @@ async function upsertAlertRequest(alertId, row) {
       row.status || null,
       row.proposed_price ?? null,
       row.settled_price ?? null,
+      sourceLink || null,
     ],
   );
 }
@@ -176,7 +178,7 @@ async function recordAlert({ messageId, channelId, authorId, authorName, content
       const { matched, truncated } = await resolveLink(link, sentAt);
       if (truncated) errors.push(`query too broad (truncated): ${link.url}`);
       for (const row of matched) {
-        await upsertAlertRequest(alertId, row);
+        await upsertAlertRequest(alertId, row, link.url);
         requestCount++;
       }
     } catch (err) {
@@ -270,6 +272,151 @@ async function sendAlert(client, { links, note } = {}) {
   });
   if (result && result.requestCount > 0) await message.react("📊").catch(() => {});
   return { messageId: message.id, requestCount: result?.requestCount ?? 0, sections };
+}
+
+// Removes a tracked alert (its request rows cascade). Used by the dashboard
+// delete button and by the Discord messageDelete listener, so deleting a test
+// alert in either place keeps the stats clean.
+async function deleteAlert({ id, messageId }) {
+  if (!db.isEnabled()) return 0;
+  const result = id
+    ? await db.query(`DELETE FROM proposer_alerts WHERE id = $1`, [id])
+    : await db.query(`DELETE FROM proposer_alerts WHERE message_id = $1`, [messageId]);
+  if (result.rowCount > 0) {
+    console.log(`${logPrefix} Deleted alert ${id ? `#${id}` : messageId} from tracking`);
+  }
+  return result.rowCount;
+}
+
+// If a tracked alert message is deleted in Discord, drop it from tracking too.
+async function handleMessageDelete(message) {
+  if (!db.isEnabled()) return;
+  if (message.channelId !== PROPOSAL_ALERTS_CHANNEL_ID) return;
+  await deleteAlert({ messageId: message.id });
+}
+
+// Links that still have tracked rounds open for proposal (nothing proposed or
+// settled yet), grouped by the original alert link — the reminder's shape.
+async function getReminderPreview() {
+  const { rows } = await db.query(
+    `SELECT COALESCE(ar.source_link, pa.links->0->>'url') AS url,
+            COUNT(*)::int AS tracked_open,
+            MIN(pa.sent_at) AS first_alerted
+     FROM alert_requests ar
+     JOIN proposer_alerts pa ON pa.id = ar.alert_id
+     WHERE ar.proposal_time IS NULL
+       AND ar.settlement_time IS NULL
+       AND COALESCE(ar.oracle_status, '') NOT IN ('expired', 'deleted', 'not_found')
+     GROUP BY 1
+     ORDER BY 3`,
+  );
+  return rows.filter((r) => r.url).map((r) => ({
+    url: r.url,
+    trackedOpen: r.tracked_open,
+    firstAlerted: r.first_alerted,
+  }));
+}
+
+// Posts a reminder in #proposal-alerts for everything still open: re-resolves
+// each original alert link live (so counts are current and anything proposed
+// in the meantime drops out) and sends the team-format message. NOT recorded
+// as a new alert — the rounds are already tracked under their original alerts,
+// and recording the reminder would double-count them in the stats.
+async function sendReminder(client) {
+  if (!db.isEnabled()) throw new Error("Database not configured");
+  const candidates = await getReminderPreview();
+  if (candidates.length === 0) {
+    throw new Error("No tracked requests are still open — nothing to remind about");
+  }
+
+  const sections = [];
+  for (const c of candidates) {
+    const [link] = parseAlertLinks(c.url);
+    if (!link) continue;
+    try {
+      const { matched } = await resolveLink(link, new Date());
+      if (matched.length > 0) sections.push({ url: c.url, count: matched.length });
+    } catch {
+      sections.push({ url: c.url, count: c.trackedOpen }); // API hiccup: use tracked count
+    }
+    await sleep(150);
+  }
+  if (sections.length === 0) {
+    throw new Error("Nothing is open for proposal right now under the tracked links");
+  }
+
+  // Chunk into <=2000-char messages; only the first pings the role.
+  const header = `<@&${PROPOSOOORS_ROLE_ID}>\n\n⏰ Reminder — still open for proposal:\n\n`;
+  const footer = "\n**DYOR**";
+  const chunks = [];
+  let current = header;
+  for (const s of sections) {
+    const block = `${s.count} request${s.count === 1 ? "" : "s"} in this event:\n${s.url}\n\n`;
+    if (current.length + block.length + footer.length > 2000) {
+      chunks.push(current);
+      current = "";
+    }
+    current += block;
+  }
+  chunks.push(current);
+
+  const channel = await client.channels.fetch(PROPOSAL_ALERTS_CHANNEL_ID);
+  const messageIds = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
+    const message = await channel.send({
+      content: chunks[i].trimEnd() + (isLast ? `\n${footer}` : ""),
+      allowedMentions: { roles: i === 0 ? [PROPOSOOORS_ROLE_ID] : [] },
+    });
+    messageIds.push(message.id);
+  }
+  const total = sections.reduce((n, s) => n + s.count, 0);
+  console.log(
+    `${logPrefix} Reminder sent: ${total} open request(s) across ${sections.length} link(s), ${messageIds.length} message(s)`,
+  );
+  return { sections, total, messageIds };
+}
+
+// One-time: fill source_link on rows recorded before the column existed.
+// Single-link alerts are a direct UPDATE; multi-link alerts replay each link's
+// query (same as recordAlert) and tag the rows it matches.
+async function backfillSourceLinks() {
+  await db.query(
+    `UPDATE alert_requests ar
+     SET source_link = pa.links->0->>'url'
+     FROM proposer_alerts pa
+     WHERE pa.id = ar.alert_id
+       AND ar.source_link IS NULL
+       AND jsonb_array_length(pa.links) = 1`,
+  );
+  const { rows: multi } = await db.query(
+    `SELECT DISTINCT pa.id, pa.sent_at, pa.links
+     FROM proposer_alerts pa
+     JOIN alert_requests ar ON ar.alert_id = pa.id
+     WHERE ar.source_link IS NULL
+       AND jsonb_array_length(pa.links) > 1`,
+  );
+  for (const alert of multi) {
+    for (const stored of alert.links || []) {
+      const [link] = parseAlertLinks(stored.url || "");
+      if (!link) continue;
+      try {
+        const { matched } = await resolveLink(link, new Date(alert.sent_at));
+        for (const row of matched) {
+          await db.query(
+            `UPDATE alert_requests SET source_link = $4
+             WHERE alert_id = $1 AND question_id = $2 AND request_timestamp = $3
+               AND source_link IS NULL`,
+            [alert.id, row.question_id || row.polymarket_v2_request_id, row.request_timestamp, link.url],
+          );
+        }
+      } catch (err) {
+        console.warn(`${logPrefix} Source-link backfill failed for ${link.url}:`, err.message);
+      }
+      await sleep(150);
+    }
+  }
+  console.log(`${logPrefix} Source-link backfill done (${multi.length} multi-link alert(s) replayed)`);
 }
 
 // Refreshes unsettled tracked rounds (proposal/dispute/settlement times,
@@ -410,6 +557,15 @@ async function runScheduledTasks(client) {
       await db.setSetting("alerts_backfill_done", "0"); // retry next cycle
     }
   }
+  if (settings.alerts_sourcelink_done !== "1") {
+    await db.setSetting("alerts_sourcelink_done", "1");
+    try {
+      await backfillSourceLinks();
+    } catch (err) {
+      console.error(`${logPrefix} Source-link backfill failed:`, err.message);
+      await db.setSetting("alerts_sourcelink_done", "0"); // retry next cycle
+    }
+  }
   try {
     await refreshPending({});
   } catch (err) {
@@ -479,6 +635,7 @@ async function listAlerts({ limit = 300 } = {}) {
       disputeTime: r.dispute_time,
       settlementTime: r.settlement_time,
       oracleStatus: r.oracle_status,
+      sourceLink: r.source_link,
       category: categorize(r),
     });
   }
@@ -604,7 +761,11 @@ module.exports = {
   resolveLink,
   recordAlert,
   sendAlert,
+  sendReminder,
+  getReminderPreview,
+  deleteAlert,
   handleMessage,
+  handleMessageDelete,
   refreshPending,
   runScheduledTasks,
   listAlerts,
