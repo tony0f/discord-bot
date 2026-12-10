@@ -25,7 +25,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api.js";
-import { Card, StatTile, EmptyState, ChartTooltip } from "../ui.jsx";
+import { Card, StatTile, EmptyState, ChartTooltip, Modal } from "../ui.jsx";
 
 const GRID = "var(--color-edge)";
 const TEXT = "var(--color-ink-3)";
@@ -107,16 +107,22 @@ function CategoryBadge({ category }) {
 
 function AlertRow({ alert, onDeleted }) {
   const [open, setOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [delBusy, setDelBusy] = useState(false);
+  const [delError, setDelError] = useState("");
   const Icon = open ? ChevronDown : ChevronRight;
 
-  async function remove(e) {
-    e.stopPropagation();
-    if (!window.confirm("Remove this alert and its tracked requests from the stats? (The Discord message is not touched.)")) return;
+  async function remove() {
+    setDelBusy(true);
+    setDelError("");
     try {
       await api.deleteAlert(alert.id);
+      setConfirmDelete(false);
       onDeleted?.();
     } catch (err) {
-      window.alert(`Delete failed: ${err.message}`);
+      setDelError(err.message);
+    } finally {
+      setDelBusy(false);
     }
   }
   return (
@@ -192,7 +198,10 @@ function AlertRow({ alert, onDeleted }) {
                 </a>
               ))}
               <button
-                onClick={remove}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmDelete(true);
+                }}
                 className="ml-auto inline-flex items-center gap-1 text-xs text-ink-3 transition-colors hover:text-s-incorrect"
                 title="Remove this alert from tracking"
               >
@@ -200,6 +209,42 @@ function AlertRow({ alert, onDeleted }) {
                 Delete alert
               </button>
             </div>
+            {confirmDelete && (
+              <Modal
+                title="Delete this alert?"
+                onClose={() => setConfirmDelete(false)}
+                actions={
+                  <>
+                    <button
+                      onClick={() => setConfirmDelete(false)}
+                      className="rounded-lg border border-edge px-3 py-1.5 text-sm text-ink-2 hover:bg-surface-2"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      onClick={remove}
+                      disabled={delBusy}
+                      className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium text-surface disabled:opacity-50"
+                      style={{ background: "var(--color-s-incorrect)" }}
+                    >
+                      <Trash2 size={13} aria-hidden />
+                      {delBusy ? "Deleting…" : "Delete"}
+                    </button>
+                  </>
+                }
+              >
+                <p>
+                  The alert by <strong>{displayName(alert.author)}</strong> ({fmtDate(alert.sentAt)})
+                  and its {alert.requestCount} tracked request(s) are removed from the stats. The
+                  Discord message is not touched.
+                </p>
+                {delError && (
+                  <p className="mt-2 text-xs" style={{ color: "var(--color-s-incorrect)" }}>
+                    {delError}
+                  </p>
+                )}
+              </Modal>
+            )}
             {alert.requests.length === 0 ? (
               <p className="text-xs text-ink-3">
                 No requests were open for proposal when this alert was sent
@@ -263,8 +308,9 @@ function SendAlertPanel({ onSent, onClose }) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState(null);
+  const [confirmList, setConfirmList] = useState(null);
 
-  async function submit() {
+  function submit() {
     const list = links.split(/\s+/).filter(Boolean);
     if (list.length === 0) {
       setFlash({ ok: false, text: "Paste at least one explorer.uma.xyz/requests link." });
@@ -275,13 +321,13 @@ function SendAlertPanel({ onSent, onClose }) {
       setFlash({ ok: false, text: `Not an explorer.uma.xyz/requests link: ${bad}` });
       return;
     }
-    if (
-      !window.confirm(
-        `This posts in #proposal-alerts and pings @Proposooors (${list.length} link${list.length === 1 ? "" : "s"}). Send?`,
-      )
-    ) {
-      return;
-    }
+    setFlash(null);
+    setConfirmList(list);
+  }
+
+  async function doSend() {
+    const list = confirmList;
+    setConfirmList(null);
     setBusy(true);
     setFlash(null);
     try {
@@ -342,6 +388,42 @@ function SendAlertPanel({ onSent, onClose }) {
           )}
         </div>
       </div>
+      {confirmList && (
+        <Modal
+          title="Send this alert?"
+          onClose={() => setConfirmList(null)}
+          actions={
+            <>
+              <button
+                onClick={() => setConfirmList(null)}
+                className="rounded-lg border border-edge px-3 py-1.5 text-sm text-ink-2 hover:bg-surface-2"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={doSend}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-surface hover:opacity-90"
+              >
+                <Megaphone size={13} aria-hidden />
+                Send alert
+              </button>
+            </>
+          }
+        >
+          <p className="text-sm text-ink-2">
+            Posts in <strong>#proposal-alerts</strong> pinging <strong>@Proposooors</strong>, with
+            live open-request counts per link:
+          </p>
+          <ul className="mt-2 space-y-1">
+            {confirmList.map((l) => (
+              <li key={l} className="truncate font-mono text-xs text-ink-3" title={l}>
+                {linkLabel(l)}
+              </li>
+            ))}
+          </ul>
+          {note.trim() && <p className="mt-2 text-xs text-ink-3">Note: {note.trim()}</p>}
+        </Modal>
+      )}
     </Card>
   );
 }
@@ -376,6 +458,7 @@ export default function Alerts() {
   const [filter, setFilter] = useState("all");
   const [showSend, setShowSend] = useState(false);
   const [remindBusy, setRemindBusy] = useState(false);
+  const [reminderLinks, setReminderLinks] = useState(null);
   const [flash, setFlash] = useState(null);
 
   function load() {
@@ -384,7 +467,7 @@ export default function Alerts() {
   }
   useEffect(load, []);
 
-  async function remind() {
+  async function openReminder() {
     setRemindBusy(true);
     setFlash(null);
     try {
@@ -393,14 +476,18 @@ export default function Alerts() {
         setFlash({ ok: false, text: "Nothing is still open — no reminder needed." });
         return;
       }
-      const total = links.reduce((n, l) => n + l.trackedOpen, 0);
-      if (
-        !window.confirm(
-          `Remind @Proposooors in #proposal-alerts about ~${total} still-open request(s) across ${links.length} event link(s)? Counts are re-checked live before sending.`,
-        )
-      ) {
-        return;
-      }
+      setReminderLinks(links);
+    } catch (e) {
+      setFlash({ ok: false, text: e.message });
+    } finally {
+      setRemindBusy(false);
+    }
+  }
+
+  async function doRemind() {
+    setReminderLinks(null);
+    setRemindBusy(true);
+    try {
       const result = await api.sendReminder();
       setFlash({
         ok: true,
@@ -443,34 +530,14 @@ export default function Alerts() {
             #proposal-alerts pings vs. what actually got proposed — tracked per request round since Sept 1
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            onClick={remind}
-            disabled={remindBusy}
-            title="Ping @Proposooors again about every request still open for proposal"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 py-1.5 text-sm font-medium text-ink transition-colors hover:bg-surface-2 disabled:opacity-50"
-          >
-            <BellRing size={14} aria-hidden />
-            {remindBusy ? "Sending…" : "Send reminder"}
-          </button>
-          <button
-            onClick={() => setShowSend((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 py-1.5 text-sm font-medium text-ink transition-colors hover:bg-surface-2"
-          >
-            <Megaphone size={14} aria-hidden />
-            Send alert
-          </button>
-        </div>
-      </header>
-
-      {flash && (
-        <p
-          className="text-sm"
-          style={{ color: flash.ok ? "var(--color-s-correct)" : "var(--color-s-incorrect)" }}
+        <button
+          onClick={() => setShowSend((v) => !v)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 py-1.5 text-sm font-medium text-ink transition-colors hover:bg-surface-2"
         >
-          {flash.text}
-        </p>
-      )}
+          <Megaphone size={14} aria-hidden />
+          Send alert
+        </button>
+      </header>
 
       {showSend && <SendAlertPanel onSent={load} onClose={() => setShowSend(false)} />}
 
@@ -608,24 +675,86 @@ export default function Alerts() {
       </div>
 
       <Card title="Alert log" subtitle="Newest first — click a row to see its requests">
-        <div className="mb-3 flex flex-wrap gap-1 rounded-lg border border-edge bg-surface-2 p-1 text-xs sm:inline-flex">
-          {LOG_FILTERS.map((f) => {
-            const count = alerts.filter(f.test).length;
-            const active = filter === f.key;
-            return (
-              <button
-                key={f.key}
-                onClick={() => setFilter(f.key)}
-                title={f.hint}
-                className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                  active ? "bg-surface text-ink shadow" : "text-ink-3 hover:text-ink"
-                }`}
-              >
-                {f.label} <span className="font-mono tabular-nums">{count}</span>
-              </button>
-            );
-          })}
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1 rounded-lg border border-edge bg-surface-2 p-1 text-xs">
+            {LOG_FILTERS.map((f) => {
+              const count = alerts.filter(f.test).length;
+              const active = filter === f.key;
+              return (
+                <button
+                  key={f.key}
+                  onClick={() => setFilter(f.key)}
+                  title={f.hint}
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    active ? "bg-surface text-ink shadow" : "text-ink-3 hover:text-ink"
+                  }`}
+                >
+                  {f.label} <span className="font-mono tabular-nums">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+          <button
+            onClick={openReminder}
+            disabled={remindBusy}
+            title="Ping @Proposooors again about every request still open for proposal"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 py-1.5 text-sm font-medium text-ink transition-colors hover:bg-surface-2 disabled:opacity-50"
+          >
+            <BellRing size={14} aria-hidden />
+            {remindBusy ? "Working…" : "Send reminder"}
+          </button>
         </div>
+        {flash && (
+          <p
+            className="mb-3 text-sm"
+            style={{ color: flash.ok ? "var(--color-s-correct)" : "var(--color-s-incorrect)" }}
+          >
+            {flash.text}
+          </p>
+        )}
+        {reminderLinks && (
+          <Modal
+            title="Send a still-open reminder?"
+            onClose={() => setReminderLinks(null)}
+            actions={
+              <>
+                <button
+                  onClick={() => setReminderLinks(null)}
+                  className="rounded-lg border border-edge px-3 py-1.5 text-sm text-ink-2 hover:bg-surface-2"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={doRemind}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-surface hover:opacity-90"
+                >
+                  <BellRing size={13} aria-hidden />
+                  Send reminder
+                </button>
+              </>
+            }
+          >
+            <p className="text-sm text-ink-2">
+              Posts in <strong>#proposal-alerts</strong> pinging <strong>@Proposooors</strong> about{" "}
+              <strong>{reminderLinks.reduce((n, l) => n + l.trackedOpen, 0)}</strong> tracked
+              still-open request(s):
+            </p>
+            <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto">
+              {reminderLinks.map((l) => (
+                <li key={l.url} className="flex items-baseline gap-2 text-xs">
+                  <span className="shrink-0 font-mono tabular-nums text-ink">{l.trackedOpen}×</span>
+                  <span className="truncate text-ink-3" title={l.url}>
+                    {linkLabel(l.url)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-3 text-xs text-ink-3">
+              Counts are re-checked live before sending, and only events that already happened are
+              included — links get an end-date filter so nobody proposes a future fixture (P4).
+            </p>
+          </Modal>
+        )}
         {filteredAlerts.length === 0 ? (
           <EmptyState>
             {alerts.length === 0 ? "No alerts recorded yet" : "No alerts match this filter"}

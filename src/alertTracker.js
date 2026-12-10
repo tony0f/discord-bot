@@ -307,6 +307,7 @@ async function getReminderPreview() {
      WHERE ar.proposal_time IS NULL
        AND ar.settlement_time IS NULL
        AND COALESCE(ar.oracle_status, '') NOT IN ('expired', 'deleted', 'not_found')
+       AND (ar.end_date IS NULL OR ar.end_date <= now())
      GROUP BY 1
      ORDER BY 3`,
   );
@@ -317,9 +318,28 @@ async function getReminderPreview() {
   }));
 }
 
+// Adds a past-events-only guard to an explorer link: date_field=end_date (if
+// none set) + date_end=<today>. Recurring fixtures reuse the same title/slug
+// query, so a September alert's link can now match a NEW round for a game that
+// hasn't been played yet — proposing on that would be P4 (too early). The
+// guard keeps both the reminder's counts and the page the link opens limited
+// to events that already happened.
+function withPastOnlyGuard(url, today) {
+  try {
+    const u = new URL(url);
+    if (!u.searchParams.get("date_field")) u.searchParams.set("date_field", "end_date");
+    const existing = u.searchParams.get("date_end");
+    if (!existing || existing > today) u.searchParams.set("date_end", today);
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
 // Posts a reminder in #proposal-alerts for everything still open: re-resolves
 // each original alert link live (so counts are current and anything proposed
-// in the meantime drops out) and sends the team-format message. NOT recorded
+// in the meantime drops out) and sends the team-format message. Links and
+// counts are guarded to past events only (see withPastOnlyGuard). NOT recorded
 // as a new alert — the rounds are already tracked under their original alerts,
 // and recording the reminder would double-count them in the stats.
 async function sendReminder(client) {
@@ -329,15 +349,22 @@ async function sendReminder(client) {
     throw new Error("No tracked requests are still open — nothing to remind about");
   }
 
+  const today = new Date().toISOString().slice(0, 10);
   const sections = [];
   for (const c of candidates) {
-    const [link] = parseAlertLinks(c.url);
+    const guardedUrl = withPastOnlyGuard(c.url, today);
+    const [link] = parseAlertLinks(guardedUrl);
     if (!link) continue;
     try {
       const { matched } = await resolveLink(link, new Date());
-      if (matched.length > 0) sections.push({ url: c.url, count: matched.length });
+      // Belt and suspenders: the API filter is day-granular, so also drop
+      // anything whose end time is still in the future.
+      const actionable = matched.filter(
+        (row) => !row.end_date || Date.parse(row.end_date) <= Date.now(),
+      );
+      if (actionable.length > 0) sections.push({ url: guardedUrl, count: actionable.length });
     } catch {
-      sections.push({ url: c.url, count: c.trackedOpen }); // API hiccup: use tracked count
+      sections.push({ url: guardedUrl, count: c.trackedOpen }); // API hiccup: use tracked count
     }
     await sleep(150);
   }

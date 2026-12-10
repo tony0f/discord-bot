@@ -59,7 +59,7 @@ export function Button({ children, variant = "primary", loading, className = "",
   );
 }
 
-export function Modal({ title, onClose, children }) {
+export function Modal({ title, onClose, children, actions }) {
   useEffect(() => {
     const onKey = (e) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
@@ -68,7 +68,10 @@ export function Modal({ title, onClose, children }) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      onClick={onClose}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -88,6 +91,7 @@ export function Modal({ title, onClose, children }) {
           </button>
         </header>
         {children}
+        {actions && <div className="mt-5 flex justify-end gap-2">{actions}</div>}
       </div>
     </div>
   );
