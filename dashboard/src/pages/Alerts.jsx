@@ -154,6 +154,12 @@ function AlertRow({ alert, onDeleted }) {
             </span>
           )}
         </td>
+        <td
+          className="px-3 py-2.5 text-center font-mono tabular-nums"
+          title={alert.rewardSymbol ? `average per request, ${alert.rewardSymbol}` : undefined}
+        >
+          {fmtMoney(alert.avgReward)}
+        </td>
         <td className="px-3 py-2.5 text-center font-mono tabular-nums">
           {fmtDuration(alert.medianMinutesToProposal)}
         </td>
@@ -181,7 +187,7 @@ function AlertRow({ alert, onDeleted }) {
       </tr>
       {open && (
         <tr className="border-t border-edge bg-surface-2/50">
-          <td colSpan={6} className="px-3 py-3">
+          <td colSpan={7} className="px-3 py-3">
             <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1">
               {(alert.links || []).map((l) => (
                 <a
@@ -768,6 +774,7 @@ export default function Alerts() {
                   <th className="px-3 py-2 font-medium">Author</th>
                   <th className="px-3 py-2 text-center font-medium">Requests</th>
                   <th className="px-3 py-2 text-center font-medium">Proposed</th>
+                  <th className="px-3 py-2 text-center font-medium">Reward</th>
                   <th className="px-3 py-2 text-center font-medium">Median Δt</th>
                   <th className="px-3 py-2 font-medium">Source</th>
                 </tr>
