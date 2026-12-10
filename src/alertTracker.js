@@ -18,6 +18,7 @@ const {
   PROPOSAL_ALERTS_CHANNEL_ID,
   VERIFIERS_ALERTS_CHANNEL_ID,
   ALERTS_BACKFILL_SINCE,
+  PROPOSOOORS_ROLE_ID,
 } = require("./config");
 
 const logPrefix = "[Alerts]";
@@ -214,6 +215,61 @@ async function handleMessage(client, message) {
     // lacks Add Reactions in the channel.
     await message.react("📊").catch(() => {});
   }
+}
+
+// Sends an alert to #proposal-alerts from the dashboard, in the team's own
+// format: @Proposooors ping, "N requests in this event:" + link per link,
+// optional note, **DYOR**. Counts come from resolving each link right now
+// (rounds currently open for proposal); a send with zero open requests is
+// refused so the role never gets pinged for nothing. The sent message is
+// recorded like any team alert (author "dashboard").
+async function sendAlert(client, { links, note } = {}) {
+  if (!db.isEnabled()) throw new Error("Database not configured");
+  const parsed = parseAlertLinks((links || []).join("\n"));
+  if (parsed.length === 0) {
+    throw new Error("No valid explorer.uma.xyz/requests?... links provided");
+  }
+
+  const now = new Date();
+  const sections = [];
+  for (const link of parsed) {
+    const { matched } = await resolveLink(link, now);
+    sections.push({ url: link.url, count: matched.length });
+    await sleep(150);
+  }
+  const totalOpen = sections.reduce((n, s) => n + s.count, 0);
+  if (totalOpen === 0) {
+    throw new Error(
+      "No requests are currently open for proposal under these links — alert not sent",
+    );
+  }
+
+  const body = sections
+    .map((s) => `${s.count} request${s.count === 1 ? "" : "s"} in this event:\n${s.url}`)
+    .join("\n\n");
+  const content =
+    `<@&${PROPOSOOORS_ROLE_ID}>\n\n` +
+    (note && note.trim() ? `${note.trim().slice(0, 300)}\n\n` : "") +
+    `${body}\n\n**DYOR**`;
+  if (content.length > 2000) {
+    throw new Error("Alert is longer than Discord's 2000-character limit — use fewer links");
+  }
+
+  const channel = await client.channels.fetch(PROPOSAL_ALERTS_CHANNEL_ID);
+  const message = await channel.send({
+    content,
+    allowedMentions: { roles: [PROPOSOOORS_ROLE_ID] },
+  });
+  const result = await recordAlert({
+    messageId: message.id,
+    channelId: message.channelId,
+    authorId: client.user?.id,
+    authorName: "dashboard",
+    content,
+    sentAt: new Date(message.createdTimestamp),
+  });
+  if (result && result.requestCount > 0) await message.react("📊").catch(() => {});
+  return { messageId: message.id, requestCount: result?.requestCount ?? 0, sections };
 }
 
 // Refreshes unsettled tracked rounds (proposal/dispute/settlement times,
@@ -547,6 +603,7 @@ module.exports = {
   parseAlertLinks,
   resolveLink,
   recordAlert,
+  sendAlert,
   handleMessage,
   refreshPending,
   runScheduledTasks,

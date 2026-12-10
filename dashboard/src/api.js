@@ -38,6 +38,8 @@ export const api = {
     request(`/api/users/${userId}/flags`, { method: "PUT", body: updates }),
   alerts: () => request("/api/alerts"),
   alertStats: () => request("/api/alerts/stats"),
+  sendAlert: (links, note) =>
+    request("/api/alerts/send", { method: "POST", body: { links, note } }),
   settings: () => request("/api/settings"),
   saveSettings: (updates) => request("/api/settings", { method: "PUT", body: updates }),
 };

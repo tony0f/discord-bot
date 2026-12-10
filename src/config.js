@@ -53,6 +53,8 @@ module.exports = {
   ORACLE_API_BASE: process.env.ORACLE_API_BASE || "https://oracle.api.otb.uma.xyz",
   // One-time history backfill window start (ISO date, UTC)
   ALERTS_BACKFILL_SINCE: process.env.ALERTS_BACKFILL_SINCE || "2026-09-01",
+  // Role the team pings in #proposal-alerts (@Proposooors)
+  PROPOSOOORS_ROLE_ID: process.env.PROPOSOOORS_ROLE_ID || "1331340773643260047",
 
   // Whitelist qualification thresholds (mirror of the official rules)
   QUALIFY_MIN_SETTLED: 5,

@@ -12,12 +12,41 @@ import {
   Tooltip,
   Legend,
 } from "recharts";
-import { ChevronDown, ChevronRight, ExternalLink, AlertTriangle } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  AlertTriangle,
+  Check,
+  Clock,
+  Info,
+  Megaphone,
+} from "lucide-react";
 import { api } from "../api.js";
 import { Card, StatTile, EmptyState, ChartTooltip } from "../ui.jsx";
 
 const GRID = "var(--color-edge)";
 const TEXT = "var(--color-ink-3)";
+
+// Discord usernames → display names
+const NAME_MAP = {
+  pumpedlunch: "Lee",
+  infinity_d: "Infinity",
+  ".genki1322": "Kamil",
+  dashboard: "Dashboard",
+};
+const displayName = (username) => NAME_MAP[username] || username || "—";
+
+function InfoTip({ text }) {
+  return (
+    <span className="group relative inline-flex items-center align-middle">
+      <Info size={12} className="cursor-help text-ink-3" aria-label="What does this mean?" />
+      <span className="pointer-events-none absolute bottom-full left-1/2 z-10 mb-1.5 hidden w-60 -translate-x-1/2 rounded-lg border border-edge bg-surface-2 px-2.5 py-2 text-left text-[11px] font-normal leading-snug text-ink-2 shadow-xl group-hover:block">
+        {text}
+      </span>
+    </span>
+  );
+}
 
 // Category colors: state palette, by meaning (acted on / waiting / missed)
 const CAT = {
@@ -75,12 +104,22 @@ function AlertRow({ alert }) {
             {fmtDate(alert.sentAt)}
           </span>
         </td>
-        <td className="px-3 py-2.5">{alert.author || "—"}</td>
+        <td className="px-3 py-2.5">{displayName(alert.author)}</td>
         <td className="px-3 py-2.5 text-center font-mono tabular-nums">{alert.requestCount}</td>
         <td className="px-3 py-2.5 text-center font-mono tabular-nums">
-          <span style={{ color: alert.proposedCount > 0 ? "var(--color-s-correct)" : "var(--color-ink-3)" }}>
-            {alert.proposedCount}/{alert.requestCount}
-          </span>
+          {alert.requestCount === 0 ? (
+            <span className="text-ink-3">—</span>
+          ) : alert.proposedCount === alert.requestCount ? (
+            <span className="inline-flex items-center gap-1" style={{ color: "var(--color-s-correct)" }}>
+              {alert.proposedCount}/{alert.requestCount}
+              <Check size={13} aria-label="all proposed" />
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1" style={{ color: "var(--color-s-pending)" }}>
+              {alert.proposedCount}/{alert.requestCount}
+              <Clock size={13} aria-label="not fully proposed" />
+            </span>
+          )}
         </td>
         <td className="px-3 py-2.5 text-center font-mono tabular-nums">
           {fmtDuration(alert.medianMinutesToProposal)}
@@ -154,21 +193,131 @@ function AlertRow({ alert }) {
   );
 }
 
+// Dashboard-triggered alert: the bot posts in #proposal-alerts pinging
+// @Proposooors, same format the team uses, and tracks it like any other alert.
+function SendAlertPanel({ onSent, onClose }) {
+  const [links, setLinks] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [flash, setFlash] = useState(null);
+
+  async function submit() {
+    const list = links.split(/\s+/).filter(Boolean);
+    if (list.length === 0) {
+      setFlash({ ok: false, text: "Paste at least one explorer.uma.xyz/requests link." });
+      return;
+    }
+    const bad = list.find((l) => !/^https?:\/\/explorer\.uma\.xyz\/requests\?/.test(l));
+    if (bad) {
+      setFlash({ ok: false, text: `Not an explorer.uma.xyz/requests link: ${bad}` });
+      return;
+    }
+    if (
+      !window.confirm(
+        `This posts in #proposal-alerts and pings @Proposooors (${list.length} link${list.length === 1 ? "" : "s"}). Send?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setFlash(null);
+    try {
+      const result = await api.sendAlert(list, note);
+      setFlash({
+        ok: true,
+        text: `Alert sent — ${result.requestCount} open request(s) now tracked.`,
+      });
+      setLinks("");
+      setNote("");
+      onSent?.();
+    } catch (e) {
+      setFlash({ ok: false, text: e.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card
+      title="Send a proposer alert"
+      subtitle="The bot posts in #proposal-alerts pinging @Proposooors, in the usual format — per-link open-request counts are filled in automatically"
+    >
+      <div className="space-y-3">
+        <textarea
+          value={links}
+          onChange={(e) => setLinks(e.target.value)}
+          placeholder={"https://explorer.uma.xyz/requests?q=...  (one link per line)"}
+          rows={3}
+          className="w-full rounded-lg border border-edge bg-surface-2 px-3 py-2 font-mono text-xs text-ink outline-none placeholder:text-ink-3 focus:border-primary"
+        />
+        <input
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="Optional note (e.g. PM clarified this market)"
+          maxLength={300}
+          className="w-full rounded-lg border border-edge bg-surface-2 px-3 py-2 text-sm text-ink outline-none placeholder:text-ink-3 focus:border-primary"
+        />
+        <div className="flex items-center gap-3">
+          <button
+            onClick={submit}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-surface transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            <Megaphone size={14} aria-hidden />
+            {busy ? "Sending…" : "Send alert"}
+          </button>
+          <button onClick={onClose} className="text-sm text-ink-3 hover:text-ink">
+            Close
+          </button>
+          {flash && (
+            <p
+              className="text-xs"
+              style={{ color: flash.ok ? "var(--color-s-correct)" : "var(--color-s-incorrect)" }}
+            >
+              {flash.text}
+            </p>
+          )}
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+const LOG_FILTERS = [
+  { key: "all", label: "All", test: () => true },
+  { key: "open", label: "Still open", test: (a) => a.openCount > 0 },
+  {
+    key: "incomplete",
+    label: "Not fully proposed",
+    test: (a) => a.requestCount > 0 && a.proposedCount < a.requestCount,
+  },
+  {
+    key: "complete",
+    label: "Fully proposed",
+    test: (a) => a.requestCount > 0 && a.proposedCount === a.requestCount,
+  },
+];
+
 export default function Alerts() {
   const [stats, setStats] = useState(null);
   const [alerts, setAlerts] = useState(null);
   const [error, setError] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [showSend, setShowSend] = useState(false);
 
-  useEffect(() => {
+  function load() {
     api.alertStats().then(setStats).catch((e) => setError(e.message));
     api.alerts().then((d) => setAlerts(d.alerts)).catch((e) => setError(e.message));
-  }, []);
+  }
+  useEffect(load, []);
 
   if (error) return <EmptyState>Failed to load: {error}</EmptyState>;
   if (!stats || !alerts) return <EmptyState>Loading…</EmptyState>;
 
   const { totals, timeToProposal, rewardBuckets, rewards, weekly } = stats;
   const proposalRate = totals.requests > 0 ? totals.proposed / totals.requests : null;
+  const activeFilter = LOG_FILTERS.find((f) => f.key === filter) || LOG_FILTERS[0];
+  const filteredAlerts = alerts.filter(activeFilter.test);
 
   const donutData = [
     { name: CAT.proposed.label, value: totals.proposed, color: CAT.proposed.color },
@@ -185,15 +334,30 @@ export default function Alerts() {
 
   return (
     <div className="space-y-6">
-      <header>
-        <h1 className="text-xl font-semibold">Proposer alerts</h1>
-        <p className="mt-0.5 text-sm text-ink-3">
-          #proposal-alerts pings vs. what actually got proposed — tracked per request round since Sept 1
-        </p>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold">Proposer alerts</h1>
+          <p className="mt-0.5 text-sm text-ink-3">
+            #proposal-alerts pings vs. what actually got proposed — tracked per request round since Sept 1
+          </p>
+        </div>
+        <button
+          onClick={() => setShowSend((v) => !v)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 py-1.5 text-sm font-medium text-ink transition-colors hover:bg-surface-2"
+        >
+          <Megaphone size={14} aria-hidden />
+          Send alert
+        </button>
       </header>
 
+      {showSend && <SendAlertPanel onSent={load} onClose={() => setShowSend(false)} />}
+
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
-        <StatTile label="Alerts sent" value={totals.alerts} hint={`${totals.requests} requests covered`} />
+        <StatTile
+          label="Alerts sent"
+          value={totals.alerts}
+          hint={`Sep 1, 2026 – today · ${totals.requests} requests covered`}
+        />
         <StatTile
           label="Proposed after alert"
           value={proposalRate === null ? "—" : `${(proposalRate * 100).toFixed(0)}%`}
@@ -203,7 +367,12 @@ export default function Alerts() {
         <StatTile
           label="Median time to proposal"
           value={fmtDuration(timeToProposal.medianMinutes)}
-          hint={`p25 ${fmtDuration(timeToProposal.p25Minutes)} · p75 ${fmtDuration(timeToProposal.p75Minutes)}`}
+          hint={
+            <span className="inline-flex items-center gap-1">
+              p25 {fmtDuration(timeToProposal.p25Minutes)} · p75 {fmtDuration(timeToProposal.p75Minutes)}
+              <InfoTip text="Percentiles of the alert→proposal delay: 25% of proposals landed within the p25 time, half within the median, and 75% within the p75 time. A large p75 means a long tail of alerts that took days to be picked up." />
+            </span>
+          }
           accent="var(--color-s-proposed)"
         />
         <StatTile
@@ -317,8 +486,27 @@ export default function Alerts() {
       </div>
 
       <Card title="Alert log" subtitle="Newest first — click a row to see its requests">
-        {alerts.length === 0 ? (
-          <EmptyState>No alerts recorded yet</EmptyState>
+        <div className="mb-3 flex flex-wrap gap-1 rounded-lg border border-edge bg-surface-2 p-1 text-xs sm:inline-flex">
+          {LOG_FILTERS.map((f) => {
+            const count = alerts.filter(f.test).length;
+            const active = filter === f.key;
+            return (
+              <button
+                key={f.key}
+                onClick={() => setFilter(f.key)}
+                className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                  active ? "bg-surface text-ink shadow" : "text-ink-3 hover:text-ink"
+                }`}
+              >
+                {f.label} <span className="font-mono tabular-nums">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+        {filteredAlerts.length === 0 ? (
+          <EmptyState>
+            {alerts.length === 0 ? "No alerts recorded yet" : "No alerts match this filter"}
+          </EmptyState>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -333,7 +521,7 @@ export default function Alerts() {
                 </tr>
               </thead>
               <tbody>
-                {alerts.map((a) => (
+                {filteredAlerts.map((a) => (
                   <AlertRow key={a.id} alert={a} />
                 ))}
               </tbody>

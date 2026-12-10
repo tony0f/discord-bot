@@ -400,6 +400,26 @@ function start(client) {
     }
   });
 
+  // Send a proposer alert to #proposal-alerts from the dashboard, in the
+  // team's usual format (@Proposooors ping + per-link open-request counts).
+  app.post("/api/alerts/send", requireAuth, async (req, res, next) => {
+    try {
+      const { links, note } = req.body || {};
+      const list = Array.isArray(links)
+        ? links
+        : String(links || "")
+            .split(/\s+/)
+            .filter(Boolean);
+      const result = await alertTracker.sendAlert(client, { links: list, note });
+      res.json(result);
+    } catch (err) {
+      if (/No valid|No requests|2000-character/.test(err.message || "")) {
+        return res.status(400).json({ error: err.message });
+      }
+      next(err);
+    }
+  });
+
   app.get("/api/settings", requireAuth, async (req, res, next) => {
     try {
       res.json({ settings: await db.getSettings() });
