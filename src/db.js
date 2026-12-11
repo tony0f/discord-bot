@@ -196,6 +196,16 @@ async function createSchema() {
   await pool.query(
     `ALTER TABLE alert_requests ADD COLUMN IF NOT EXISTS source_link TEXT;`,
   );
+  // Slack lifecycle notifications: where the alert came from (channel + the
+  // confirmation message ts used as the thread root) and dedupe markers for
+  // the "all proposed" / "all settled" updates; disputes dedupe per round.
+  await pool.query(`
+    ALTER TABLE proposer_alerts ADD COLUMN IF NOT EXISTS slack_channel_id TEXT;
+    ALTER TABLE proposer_alerts ADD COLUMN IF NOT EXISTS slack_thread_ts TEXT;
+    ALTER TABLE proposer_alerts ADD COLUMN IF NOT EXISTS slack_notified_proposed_at TIMESTAMPTZ;
+    ALTER TABLE proposer_alerts ADD COLUMN IF NOT EXISTS slack_notified_settled_at TIMESTAMPTZ;
+    ALTER TABLE alert_requests ADD COLUMN IF NOT EXISTS slack_dispute_notified_at TIMESTAMPTZ;
+  `);
   await pool.query(
     `CREATE INDEX IF NOT EXISTS idx_alert_requests_alert ON alert_requests (alert_id);`,
   );

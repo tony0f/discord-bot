@@ -282,6 +282,7 @@ async function sendAlert(client, { links, note, authorName, authorId } = {}) {
   });
   if (result && result.requestCount > 0) await message.react("📊").catch(() => {});
   return {
+    alertId: result?.alertId ?? null,
     messageId: message.id,
     url: message.url,
     requestCount: result?.requestCount ?? 0,

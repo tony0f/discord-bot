@@ -14,6 +14,7 @@
 // command/button to one Slack channel.
 const express = require("express");
 const crypto = require("crypto");
+const db = require("./db");
 const alertTracker = require("./alertTracker");
 
 const BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
@@ -325,10 +326,24 @@ async function finishSend(client, viewId, meta) {
       ),
     }).catch(() => {});
     if (meta.channel) {
-      await slackApi("chat.postMessage", {
-        channel: meta.channel,
-        text: `:white_check_mark: <@${meta.userId}> sent a proposer alert to Discord — ${result.requestCount} open request(s). <${result.url}|View in Discord>`,
-      }).catch(() => {}); // bot not in the channel — modal already confirmed
+      let threadTs = null;
+      try {
+        const posted = await slackApi("chat.postMessage", {
+          channel: meta.channel,
+          text: `:white_check_mark: <@${meta.userId}> sent a proposer alert to Discord — ${result.requestCount} open request(s). <${result.url}|View in Discord>`,
+        });
+        threadTs = posted.ts;
+      } catch {} // bot not in the channel — the modal already confirmed
+      // Remember where this alert came from so lifecycle updates (proposed /
+      // disputed / settled) can land in the confirmation message's thread.
+      if (result.alertId) {
+        await db
+          .query(
+            `UPDATE proposer_alerts SET slack_channel_id = $2, slack_thread_ts = $3 WHERE id = $1`,
+            [result.alertId, meta.channel, threadTs],
+          )
+          .catch((err) => console.error(`${logPrefix} saving Slack origin failed:`, err));
+      }
     }
   } catch (err) {
     console.error(`${logPrefix} send failed:`, err);
@@ -336,6 +351,127 @@ async function finishSend(client, viewId, meta) {
       view_id: viewId,
       view: infoView(`:x: *Alert NOT sent:* ${escapeMrkdwn(err.message)}`),
     }).catch(() => {});
+  }
+}
+
+// ---- Lifecycle notifications ----------------------------------------------
+// Runs each watcher cycle (right after the tracker's refresher updated the
+// alert_requests rows): closes the loop for alerts sent FROM Slack by posting
+// threaded updates under the original confirmation message — every dispute
+// (per round; rare and important), "all proposed", and "all settled".
+// Dedupe markers are written BEFORE posting, so a Slack hiccup can never
+// retry-spam a channel — a missed update is acceptable, a flood is not.
+
+const NOTIFY_BATCH = 10; // per kind per cycle
+
+function fmtDuration(ms) {
+  const m = Math.round(ms / 60000);
+  if (m < 60) return `${m}m`;
+  const h = m / 60;
+  if (h < 48) return `${h.toFixed(1)}h`;
+  return `${(h / 24).toFixed(1)}d`;
+}
+
+async function postUpdate(target, text) {
+  await slackApi("chat.postMessage", {
+    channel: target.slack_channel_id,
+    ...(target.slack_thread_ts ? { thread_ts: target.slack_thread_ts } : {}),
+    text,
+  });
+}
+
+async function notifyLifecycle() {
+  if (!isEnabled() || !db.isEnabled()) return;
+
+  // 1. Disputes — one notice per disputed round.
+  const disputes = await db.query(
+    `SELECT ar.id, ar.title, ar.market_slug, pa.slack_channel_id, pa.slack_thread_ts
+     FROM alert_requests ar
+     JOIN proposer_alerts pa ON pa.id = ar.alert_id
+     WHERE pa.slack_channel_id IS NOT NULL
+       AND ar.dispute_time IS NOT NULL
+       AND ar.slack_dispute_notified_at IS NULL
+     ORDER BY ar.dispute_time
+     LIMIT $1`,
+    [NOTIFY_BATCH],
+  );
+  for (const row of disputes.rows) {
+    await db.query(
+      `UPDATE alert_requests SET slack_dispute_notified_at = now() WHERE id = $1`,
+      [row.id],
+    );
+    const label = row.title || row.market_slug || "a request";
+    const url = explorerSearchUrl(row.market_slug || row.title || "");
+    await postUpdate(
+      row,
+      `:scales: A proposal from this alert was *disputed*: <${url}|${escapeMrkdwn(label)}> — it now goes through UMA's dispute resolution.`,
+    ).catch((err) => console.error(`${logPrefix} dispute notice failed:`, err.message));
+  }
+
+  // 2. Fully proposed — every tracked round proposed (or otherwise closed).
+  const proposed = await db.query(
+    `SELECT pa.id, pa.sent_at, pa.slack_channel_id, pa.slack_thread_ts,
+            COUNT(*)::int AS total,
+            COUNT(*) FILTER (WHERE ar.proposal_time IS NOT NULL)::int AS proposed,
+            MAX(ar.proposal_time) AS last_proposal
+     FROM proposer_alerts pa
+     JOIN alert_requests ar ON ar.alert_id = pa.id
+     WHERE pa.slack_channel_id IS NOT NULL
+       AND pa.slack_notified_proposed_at IS NULL
+     GROUP BY pa.id
+     HAVING COUNT(*) FILTER (
+              WHERE ar.proposal_time IS NULL
+                AND ar.settlement_time IS NULL
+                AND COALESCE(ar.oracle_status, '') NOT IN ('expired', 'deleted', 'not_found')
+            ) = 0
+        AND COUNT(*) FILTER (WHERE ar.proposal_time IS NOT NULL) > 0
+     LIMIT $1`,
+    [NOTIFY_BATCH],
+  );
+  for (const row of proposed.rows) {
+    await db.query(
+      `UPDATE proposer_alerts SET slack_notified_proposed_at = now() WHERE id = $1`,
+      [row.id],
+    );
+    const took =
+      row.last_proposal && row.sent_at
+        ? ` — last one ${fmtDuration(new Date(row.last_proposal) - new Date(row.sent_at))} after the alert`
+        : "";
+    const partial =
+      row.proposed < row.total ? ` (${row.total - row.proposed} closed without a proposal)` : "";
+    await postUpdate(
+      row,
+      `:white_check_mark: All *${row.proposed}/${row.total}* requests from this alert have been proposed${took}${partial}.`,
+    ).catch((err) => console.error(`${logPrefix} proposed notice failed:`, err.message));
+  }
+
+  // 3. Fully settled — the loop is closed.
+  const settled = await db.query(
+    `SELECT pa.id, pa.slack_channel_id, pa.slack_thread_ts,
+            COUNT(*)::int AS total,
+            COUNT(*) FILTER (WHERE ar.dispute_time IS NOT NULL)::int AS disputed
+     FROM proposer_alerts pa
+     JOIN alert_requests ar ON ar.alert_id = pa.id
+     WHERE pa.slack_channel_id IS NOT NULL
+       AND pa.slack_notified_settled_at IS NULL
+     GROUP BY pa.id
+     HAVING COUNT(*) FILTER (
+              WHERE ar.settlement_time IS NULL
+                AND COALESCE(ar.oracle_status, '') NOT IN ('expired', 'deleted', 'not_found')
+            ) = 0
+     LIMIT $1`,
+    [NOTIFY_BATCH],
+  );
+  for (const row of settled.rows) {
+    await db.query(
+      `UPDATE proposer_alerts SET slack_notified_settled_at = now() WHERE id = $1`,
+      [row.id],
+    );
+    const disputedNote = row.disputed > 0 ? ` (${row.disputed} went through a dispute)` : "";
+    await postUpdate(
+      row,
+      `:checkered_flag: All *${row.total}* requests from this alert have settled${disputedNote} — cycle closed.`,
+    ).catch((err) => console.error(`${logPrefix} settled notice failed:`, err.message));
   }
 }
 
@@ -476,4 +612,4 @@ function registerRoutes(app, client) {
   );
 }
 
-module.exports = { registerRoutes, isEnabled, normalizeLinksInput, linkLabel };
+module.exports = { registerRoutes, isEnabled, notifyLifecycle, normalizeLinksInput, linkLabel };

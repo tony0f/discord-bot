@@ -7,6 +7,7 @@ const { PROPOSAL_REQUESTS_CHANNEL_ID } = require("./config");
 const onchain = require("./onchain");
 const wl = require("./whitelist");
 const alertTracker = require("./alertTracker");
+const slackAlerts = require("./slackAlerts");
 
 let isCycleRunning = false;
 const logPrefix = "[PR Watcher]";
@@ -495,6 +496,12 @@ async function runCycle(client) {
 
     // 3b. Proposer-alerts tracker (one-time backfill + lifecycle refresher).
     await alertTracker.runScheduledTasks(client);
+
+    // 3c. Slack lifecycle updates for alerts sent from Slack (proposed /
+    //     disputed / settled, threaded under the confirmation message).
+    await slackAlerts.notifyLifecycle().catch((err) => {
+      console.error(`${logPrefix} Slack lifecycle notifications failed:`, err);
+    });
 
     // 4. Refresh the live board.
     await refreshDashboard(client);
