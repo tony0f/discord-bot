@@ -76,6 +76,63 @@ function escapeMrkdwn(text) {
   return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+// ---- Input normalization ---------------------------------------------------
+// The PM team pastes whatever they have: explorer links, Polymarket links, or
+// bare market/event slugs & IDs (what Lee and Bel agreed on). Everything is
+// normalized to an explorer.uma.xyz/requests?q=<identifier> link so the rest
+// of the pipeline (parseAlertLinks → oracle resolution) is unchanged — and
+// the preview's live counts immediately show whether the identifier matched.
+
+function explorerSearchUrl(q) {
+  return `https://explorer.uma.xyz/requests?q=${encodeURIComponent(q)}`;
+}
+
+// One input line → explorer URL (or null for blank lines).
+function identifierToExplorerUrl(line) {
+  const t = line.trim().replace(/[),.\]]+$/, "");
+  if (!t) return null;
+  if (/explorer\.uma\.xyz\/requests\?/i.test(t)) return t;
+  // Polymarket page → last path segment is the most specific slug
+  // (event page → event slug, market page → market slug).
+  const pm = t.match(/polymarket\.com\/(?:event|market|sports)s?\/([^?\s#]+)/i);
+  if (pm) {
+    const segs = pm[1].split("/").filter(Boolean);
+    return segs.length ? explorerSearchUrl(segs[segs.length - 1]) : null;
+  }
+  if (/^https?:\/\//i.test(t)) {
+    // Any other URL (e.g. predict.fun): try its last path segment as a slug.
+    try {
+      const segs = new URL(t).pathname.split("/").filter(Boolean);
+      if (segs.length) return explorerSearchUrl(segs[segs.length - 1]);
+    } catch {}
+    return null;
+  }
+  return explorerSearchUrl(t); // bare slug / market id / title search
+}
+
+// Multi-line input → deduped explorer URLs, one per line.
+function normalizeLinksInput(text) {
+  const urls = [];
+  const seen = new Set();
+  for (const line of String(text || "").split(/\n+/)) {
+    const url = identifierToExplorerUrl(line);
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      urls.push(url);
+    }
+  }
+  return urls;
+}
+
+// Short human label for an explorer link (its q= identifier, or "filter").
+function linkLabel(url) {
+  try {
+    const q = new URL(url).searchParams.get("q");
+    if (q) return q.length > 42 ? q.slice(0, 39) + "…" : q;
+  } catch {}
+  return "explorer filter";
+}
+
 // ---- Views ---------------------------------------------------------------
 
 function formView(meta) {
@@ -88,14 +145,44 @@ function formView(meta) {
     close: { type: "plain_text", text: "Cancel" },
     blocks: [
       {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: ":warning: *Please do not indicate how a market should resolve* — just flag it for proposers.",
+        },
+      },
+      {
         type: "input",
         block_id: "links",
-        label: { type: "plain_text", text: "Explorer links (one per line)" },
+        label: { type: "plain_text", text: "Markets (one per line)" },
         element: {
           type: "plain_text_input",
           action_id: "v",
           multiline: true,
-          placeholder: { type: "plain_text", text: "https://explorer.uma.xyz/requests?q=..." },
+          placeholder: {
+            type: "plain_text",
+            text: "Explorer or Polymarket links, market/event slugs, or market IDs",
+          },
+        },
+      },
+      {
+        type: "input",
+        block_id: "flags",
+        optional: true,
+        label: { type: "plain_text", text: "Flags" },
+        element: {
+          type: "checkboxes",
+          action_id: "v",
+          options: [
+            {
+              value: "clarified",
+              text: { type: "mrkdwn", text: "*Clarified by Polymarket*" },
+              description: {
+                type: "plain_text",
+                text: "Adds a note at the top of the alert",
+              },
+            },
+          ],
         },
       },
       {
@@ -125,7 +212,12 @@ function infoView(text) {
 
 function previewView(meta, { sections, totalOpen, content }) {
   const countLines = sections
-    .map((s) => `• *${s.count}* open request${s.count === 1 ? "" : "s"} — ${s.url}`)
+    .map(
+      (s) =>
+        `• *${s.count}* open request${s.count === 1 ? "" : "s"} — <${s.url}|${escapeMrkdwn(
+          linkLabel(s.url),
+        )}>`,
+    )
     .join("\n");
   const preview =
     "*Message that will be posted to Discord #proposal-alerts:*\n```" +
@@ -327,15 +419,28 @@ function registerRoutes(app, client) {
 
       if (view.callback_id === "alert_form") {
         const linksText = view.state?.values?.links?.v?.value || "";
-        const note = view.state?.values?.note?.v?.value || "";
-        if (alertTracker.parseAlertLinks(linksText).length === 0) {
+        const userNote = view.state?.values?.note?.v?.value || "";
+        const clarified = (view.state?.values?.flags?.v?.selected_options || []).some(
+          (o) => o.value === "clarified",
+        );
+        const urls = normalizeLinksInput(linksText);
+        if (urls.length === 0 || alertTracker.parseAlertLinks(urls.join("\n")).length === 0) {
           return res.json({
             response_action: "errors",
-            errors: { links: "No valid explorer.uma.xyz/requests?... links found" },
+            errors: {
+              links: "Nothing usable found — paste explorer/Polymarket links, slugs, or market IDs (one per line)",
+            },
           });
         }
-        meta.links = linksText;
-        meta.note = note;
+        meta.links = urls.join("\n");
+        meta.note = [
+          clarified
+            ? "⚠️ **Clarified by Polymarket** — check the updated market rules."
+            : "",
+          userNote.trim(),
+        ]
+          .filter(Boolean)
+          .join("\n");
         if (JSON.stringify(meta).length > 2900) {
           return res.json({
             response_action: "errors",
@@ -371,4 +476,4 @@ function registerRoutes(app, client) {
   );
 }
 
-module.exports = { registerRoutes, isEnabled };
+module.exports = { registerRoutes, isEnabled, normalizeLinksInput, linkLabel };

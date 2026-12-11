@@ -244,7 +244,7 @@ async function buildAlert({ links, note } = {}) {
     .join("\n\n");
   const content =
     `<@&${PROPOSOOORS_ROLE_ID}>\n\n` +
-    (note && note.trim() ? `${note.trim().slice(0, 300)}\n\n` : "") +
+    (note && note.trim() ? `${note.trim().slice(0, 400)}\n\n` : "") +
     `${body}\n\n**DYOR**`;
   return { sections, totalOpen, content };
 }
