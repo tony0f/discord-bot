@@ -85,7 +85,10 @@ function escapeMrkdwn(text) {
 // the preview's live counts immediately show whether the identifier matched.
 
 function explorerSearchUrl(q) {
-  return `https://explorer.uma.xyz/requests?q=${encodeURIComponent(q)}`;
+  // status=all → the explorer opens on the "All" tab, so the link still shows
+  // the request after it moves through proposed/disputed/settled (the default
+  // tab hides anything past its lifecycle stage).
+  return `https://explorer.uma.xyz/requests?q=${encodeURIComponent(q)}&status=all`;
 }
 
 // One input line → explorer URL (or null for blank lines).
