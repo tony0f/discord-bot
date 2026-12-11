@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Trophy, Phone, ShieldCheck, Pencil, Search, Copy, RefreshCw, AlertTriangle, Send } from "lucide-react";
+import { Trophy, Phone, ShieldCheck, Pencil, Search, Copy, RefreshCw, AlertTriangle, Send, Trash2 } from "lucide-react";
 import { api } from "../api.js";
 import { Card, EmptyState, Button, Modal } from "../ui.jsx";
 
@@ -28,11 +28,51 @@ function WhitelistBatch({ flash, onSynced }) {
   const [batch, setBatch] = useState(null);
   const [syncing, setSyncing] = useState(false);
   const [reminding, setReminding] = useState(false);
+  const [confirmRemind, setConfirmRemind] = useState(false);
+  const [rowBusy, setRowBusy] = useState(null);
+  const [editRow, setEditRow] = useState(null); // ready-row whose wallet is being edited
+  const [editWallet, setEditWallet] = useState("");
+  const [editError, setEditError] = useState("");
+  const [removeRow, setRemoveRow] = useState(null); // ready-row being removed
 
   const load = () => api.whitelistBatch().then(setBatch).catch(() => setBatch(null));
   useEffect(() => {
     load();
   }, []);
+
+  // All ready-row actions go through the same user_flags endpoint the
+  // leaderboard table uses, then refresh both the batch and the table.
+  const updateRow = async (row, updates, successMsg) => {
+    setRowBusy(row.userId);
+    try {
+      await api.updateUserFlags(row.userId, { username: row.username, ...updates });
+      flash(successMsg);
+      await load();
+      onSynced();
+      return true;
+    } catch (e) {
+      flash(`Error: ${e.message}`);
+      return false;
+    } finally {
+      setRowBusy(null);
+    }
+  };
+
+  const saveWallet = async () => {
+    const value = editWallet.trim();
+    if (value && !/^0x[a-fA-F0-9]{40}$/.test(value)) {
+      setEditError("That doesn't look like an EVM address (0x + 40 hex characters).");
+      return;
+    }
+    const ok = await updateRow(
+      editRow,
+      { wallet: value || null },
+      value
+        ? `Updated ${editRow.username}'s wallet.`
+        : `Cleared ${editRow.username}'s wallet — they move to the missing-wallet list.`,
+    );
+    if (ok) setEditRow(null);
+  };
 
   const copy = async () => {
     try {
@@ -61,19 +101,16 @@ function WhitelistBatch({ flash, onSynced }) {
     }
   };
 
-  const remind = async () => {
-    const missing = batch.missingWallet.length;
-    if (missing === 0) {
+  const remind = () => {
+    if (batch.missingWallet.length === 0) {
       flash("Nothing to send: every qualified user already has a wallet on file.");
       return;
     }
-    if (
-      !window.confirm(
-        `Post the wallet reminder in #proposal-requests now? It pings only the ${missing} user(s) missing a wallet.`,
-      )
-    ) {
-      return;
-    }
+    setConfirmRemind(true);
+  };
+
+  const doRemind = async () => {
+    setConfirmRemind(false);
     setReminding(true);
     try {
       const d = await api.whitelistRemind();
@@ -119,10 +156,132 @@ function WhitelistBatch({ flash, onSynced }) {
               <Copy size={13} aria-hidden /> Copy
             </Button>
           </div>
-          <pre className="max-h-48 overflow-auto rounded-lg border border-edge bg-surface-2 p-3 font-mono text-xs leading-relaxed">
-            {batch.copyText}
-          </pre>
+          <div className="max-h-56 overflow-auto rounded-lg border border-edge bg-surface-2">
+            <table className="w-full font-mono text-xs leading-relaxed">
+              <tbody>
+                {batch.ready.map((r) => (
+                  <tr key={r.userId} className="group border-b border-edge/60 last:border-0">
+                    <td className="whitespace-nowrap py-1.5 pl-3 pr-4">{r.username} - request bot</td>
+                    <td className="w-full py-1.5 pr-3 text-ink-2">{r.flags.wallet}</td>
+                    <td className="whitespace-nowrap py-1 pr-2 text-right">
+                      <button
+                        onClick={() => {
+                          setEditRow(r);
+                          setEditWallet(r.flags.wallet || "");
+                          setEditError("");
+                        }}
+                        disabled={rowBusy === r.userId}
+                        title="Edit wallet"
+                        aria-label={`Edit ${r.username}'s wallet`}
+                        className="cursor-pointer rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface hover:text-ink disabled:opacity-50"
+                      >
+                        <Pencil size={12} />
+                      </button>
+                      <button
+                        onClick={() => setRemoveRow(r)}
+                        disabled={rowBusy === r.userId}
+                        title="Remove from this batch"
+                        aria-label={`Remove ${r.username} from the batch`}
+                        className="cursor-pointer rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-surface hover:text-s-incorrect disabled:opacity-50"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
+      )}
+
+      {editRow && (
+        <Modal title={`Edit wallet — ${editRow.username}`} onClose={() => setEditRow(null)}>
+          <input
+            value={editWallet}
+            onChange={(e) => {
+              setEditWallet(e.target.value);
+              setEditError("");
+            }}
+            placeholder="0x… (leave empty to clear)"
+            autoFocus
+            aria-label="Wallet address"
+            className="w-full rounded-lg border border-edge bg-surface-2 px-3 py-2 font-mono text-sm outline-none transition-colors focus:border-primary"
+          />
+          {editError && <p className="mt-2 text-xs text-s-incorrect">{editError}</p>}
+          <p className="mt-2 text-xs text-ink-3">
+            This is the address that goes into the whitelist sheet. Clearing it moves the user to the
+            missing-wallet list (they'd be pinged again).
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="subtle" onClick={() => setEditRow(null)}>Cancel</Button>
+            <Button loading={rowBusy === editRow.userId} onClick={saveWallet}>Save</Button>
+          </div>
+        </Modal>
+      )}
+
+      {removeRow && (
+        <Modal title={`Remove ${removeRow.username} from the batch?`} onClose={() => setRemoveRow(null)}>
+          <p className="text-sm text-ink-2">Pick what "remove" means for this user:</p>
+          <ul className="mt-2 space-y-1.5 text-xs text-ink-3">
+            <li>
+              <strong className="text-ink-2">Mark whitelisted</strong> — they're already on the
+              whitelist (added manually); leaves every future batch.
+            </li>
+            <li>
+              <strong className="text-ink-2">Clear wallet</strong> — the saved address is wrong or
+              shouldn't be used; they move to the missing-wallet list and get pinged again.
+            </li>
+          </ul>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="subtle" onClick={() => setRemoveRow(null)}>Cancel</Button>
+            <Button
+              variant="subtle"
+              loading={rowBusy === removeRow.userId}
+              onClick={async () => {
+                const ok = await updateRow(
+                  removeRow,
+                  { wallet: null },
+                  `Cleared ${removeRow.username}'s wallet — moved to the missing-wallet list.`,
+                );
+                if (ok) setRemoveRow(null);
+              }}
+            >
+              <Trash2 size={13} aria-hidden /> Clear wallet
+            </Button>
+            <Button
+              loading={rowBusy === removeRow.userId}
+              onClick={async () => {
+                const ok = await updateRow(
+                  removeRow,
+                  { whitelisted: true },
+                  `${removeRow.username} marked as whitelisted — removed from the batch.`,
+                );
+                if (ok) setRemoveRow(null);
+              }}
+            >
+              <ShieldCheck size={13} aria-hidden /> Mark whitelisted
+            </Button>
+          </div>
+        </Modal>
+      )}
+
+      {confirmRemind && (
+        <Modal title="Send the wallet reminder?" onClose={() => setConfirmRemind(false)}>
+          <p className="text-sm text-ink-2">
+            Posts in <strong>#proposal-requests</strong> now, pinging only the{" "}
+            <strong>{batch.missingWallet.length}</strong> qualified user(s) missing a wallet:
+          </p>
+          <p className="mt-2 text-xs text-ink-3">
+            {batch.missingWallet.map((r) => r.username).join(", ")}
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="subtle" onClick={() => setConfirmRemind(false)}>Cancel</Button>
+            <Button onClick={doRemind}>
+              <Send size={13} aria-hidden /> Send reminder
+            </Button>
+          </div>
+        </Modal>
       )}
 
       {batch.missingWallet.length > 0 && (
