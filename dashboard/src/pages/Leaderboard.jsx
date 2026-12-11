@@ -126,7 +126,12 @@ function WhitelistBatch({ flash, onSynced }) {
     }
   };
 
-  if (!batch || (batch.ready.length === 0 && batch.missingWallet.length === 0)) return null;
+  if (
+    !batch ||
+    (batch.ready.length === 0 && batch.missingWallet.length === 0 && (batch.excluded || []).length === 0)
+  ) {
+    return null;
+  }
 
   return (
     <Card className="space-y-4 p-4">
@@ -221,46 +226,28 @@ function WhitelistBatch({ flash, onSynced }) {
       )}
 
       {removeRow && (
-        <Modal title={`Remove ${removeRow.username} from the batch?`} onClose={() => setRemoveRow(null)}>
-          <p className="text-sm text-ink-2">Pick what "remove" means for this user:</p>
-          <ul className="mt-2 space-y-1.5 text-xs text-ink-3">
-            <li>
-              <strong className="text-ink-2">Mark whitelisted</strong> — they're already on the
-              whitelist (added manually); leaves every future batch.
-            </li>
-            <li>
-              <strong className="text-ink-2">Clear wallet</strong> — the saved address is wrong or
-              shouldn't be used; they move to the missing-wallet list and get pinged again.
-            </li>
-          </ul>
+        <Modal title={`Remove ${removeRow.username} from the list?`} onClose={() => setRemoveRow(null)}>
+          <p className="text-sm text-ink-2">
+            They won't be included in upcoming whitelist updates — nothing else changes: they stay
+            qualified and keep their saved wallet.
+          </p>
+          <p className="mt-2 text-xs text-ink-3">
+            You can bring them back anytime from the "Excluded" line under the list.
+          </p>
           <div className="mt-4 flex justify-end gap-2">
             <Button variant="subtle" onClick={() => setRemoveRow(null)}>Cancel</Button>
             <Button
-              variant="subtle"
               loading={rowBusy === removeRow.userId}
               onClick={async () => {
                 const ok = await updateRow(
                   removeRow,
-                  { wallet: null },
-                  `Cleared ${removeRow.username}'s wallet — moved to the missing-wallet list.`,
+                  { batchExcluded: true },
+                  `${removeRow.username} removed from the list — won't be in upcoming updates.`,
                 );
                 if (ok) setRemoveRow(null);
               }}
             >
-              <Trash2 size={13} aria-hidden /> Clear wallet
-            </Button>
-            <Button
-              loading={rowBusy === removeRow.userId}
-              onClick={async () => {
-                const ok = await updateRow(
-                  removeRow,
-                  { whitelisted: true },
-                  `${removeRow.username} marked as whitelisted — removed from the batch.`,
-                );
-                if (ok) setRemoveRow(null);
-              }}
-            >
-              <ShieldCheck size={13} aria-hidden /> Mark whitelisted
+              <Trash2 size={13} aria-hidden /> Remove from list
             </Button>
           </div>
         </Modal>
@@ -282,6 +269,27 @@ function WhitelistBatch({ flash, onSynced }) {
             </Button>
           </div>
         </Modal>
+      )}
+
+      {(batch.excluded || []).length > 0 && (
+        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-3">
+          <span>Excluded from updates:</span>
+          {batch.excluded.map((r) => (
+            <span key={r.userId} className="inline-flex items-center gap-1">
+              {r.username}
+              <button
+                onClick={() =>
+                  updateRow(r, { batchExcluded: false }, `${r.username} restored to the list.`)
+                }
+                disabled={rowBusy === r.userId}
+                title={`Restore ${r.username} to the list`}
+                className="cursor-pointer rounded px-1 text-primary hover:underline disabled:opacity-50"
+              >
+                restore
+              </button>
+            </span>
+          ))}
+        </p>
       )}
 
       {batch.missingWallet.length > 0 && (

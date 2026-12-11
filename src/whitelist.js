@@ -124,14 +124,20 @@ function batchCopyText(rows) {
 async function getWhitelistBatch() {
   const qualified = await getQualifiedUsers();
   const pending = qualified.filter((r) => !r.flags.whitelisted);
-  const ready = pending.filter((r) => r.flags.wallet);
-  const missingWallet = pending.filter((r) => !r.flags.wallet);
+  // Manually excluded via the dashboard: kept out of the ready list, the
+  // missing-wallet list AND the reminder ping, but listed so they can be
+  // restored.
+  const excluded = pending.filter((r) => r.flags.batch_excluded);
+  const included = pending.filter((r) => !r.flags.batch_excluded);
+  const ready = included.filter((r) => r.flags.wallet);
+  const missingWallet = included.filter((r) => !r.flags.wallet);
   const settings = await db.getSettings();
   return {
     qualifiedCount: qualified.length,
     whitelistedCount: qualified.length - pending.length,
     ready,
     missingWallet,
+    excluded,
     copyText: batchCopyText(ready),
     lastSync: settings.whitelist_last_sync || null,
     onchainSize: parseInt(settings.whitelist_onchain_size || "0", 10) || null,

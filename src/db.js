@@ -112,6 +112,10 @@ async function createSchema() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
   `);
+  // Excluded from the monthly whitelist batch (dashboard "remove from list")
+  await pool.query(`
+    ALTER TABLE user_flags ADD COLUMN IF NOT EXISTS batch_excluded BOOLEAN NOT NULL DEFAULT FALSE;
+  `);
 
   // Community warnings: many per request, at most one per reporter
   await pool.query(`
