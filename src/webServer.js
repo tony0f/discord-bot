@@ -7,6 +7,7 @@ const db = require("./db");
 const pr = require("./proposalRequests");
 const wl = require("./whitelist");
 const alertTracker = require("./alertTracker");
+const slackAlerts = require("./slackAlerts");
 const { registerDiscordProxy } = require("./discordProxy");
 
 
@@ -60,6 +61,9 @@ function start(client) {
   app.set("trust proxy", 1);
   app.use(express.json());
   app.use(cookieParser());
+
+  // Slack entry point for proposer alerts (no-op unless SLACK_* env vars set).
+  slackAlerts.registerRoutes(app, client);
 
   // ---- Auth ----
   app.post("/api/login", (req, res) => {

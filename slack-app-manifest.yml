@@ -1,0 +1,31 @@
+# Slack app manifest for the proposer-alerts entry point (src/slackAlerts.js).
+# Create the app at https://api.slack.com/apps → "Create New App" → "From a
+# manifest" → pick the workspace → paste this file. After installing, copy the
+# Bot User OAuth Token (xoxb-..., OAuth & Permissions) and the Signing Secret
+# (Basic Information) into Railway as SLACK_BOT_TOKEN / SLACK_SIGNING_SECRET.
+display_information:
+  name: UMA Proposer Alerter
+  description: Send proposer alerts to the UMA Discord with a live preview
+  background_color: "#1a1a2e"
+features:
+  bot_user:
+    display_name: UMA Proposer Alerter
+    always_online: true
+  slash_commands:
+    - command: /proposer-alert
+      url: https://proposal-requests.up.railway.app/slack/commands
+      description: Send a proposer alert to the UMA Discord
+      usage_hint: "[button]"
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - commands
+      - chat:write
+settings:
+  interactivity:
+    is_enabled: true
+    request_url: https://proposal-requests.up.railway.app/slack/interactions
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

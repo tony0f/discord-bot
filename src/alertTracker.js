@@ -219,14 +219,12 @@ async function handleMessage(client, message) {
   }
 }
 
-// Sends an alert to #proposal-alerts from the dashboard, in the team's own
-// format: @Proposooors ping, "N requests in this event:" + link per link,
-// optional note, **DYOR**. Counts come from resolving each link right now
-// (rounds currently open for proposal); a send with zero open requests is
-// refused so the role never gets pinged for nothing. The sent message is
-// recorded like any team alert (author "dashboard").
-async function sendAlert(client, { links, note } = {}) {
-  if (!db.isEnabled()) throw new Error("Database not configured");
+// Resolves the given links live (rounds currently open for proposal) and
+// formats the team-style alert message. Shared by the dashboard send and the
+// Slack preview, so a preview always shows exactly what would be posted.
+// Does NOT refuse zero open requests — callers decide (the preview wants to
+// show "nothing open" instead of erroring).
+async function buildAlert({ links, note } = {}) {
   const parsed = parseAlertLinks((links || []).join("\n"));
   if (parsed.length === 0) {
     throw new Error("No valid explorer.uma.xyz/requests?... links provided");
@@ -240,11 +238,6 @@ async function sendAlert(client, { links, note } = {}) {
     await sleep(150);
   }
   const totalOpen = sections.reduce((n, s) => n + s.count, 0);
-  if (totalOpen === 0) {
-    throw new Error(
-      "No requests are currently open for proposal under these links — alert not sent",
-    );
-  }
 
   const body = sections
     .map((s) => `${s.count} request${s.count === 1 ? "" : "s"} in this event:\n${s.url}`)
@@ -253,6 +246,23 @@ async function sendAlert(client, { links, note } = {}) {
     `<@&${PROPOSOOORS_ROLE_ID}>\n\n` +
     (note && note.trim() ? `${note.trim().slice(0, 300)}\n\n` : "") +
     `${body}\n\n**DYOR**`;
+  return { sections, totalOpen, content };
+}
+
+// Sends an alert to #proposal-alerts from the dashboard or Slack, in the
+// team's own format: @Proposooors ping, "N requests in this event:" + link
+// per link, optional note, **DYOR**. Counts come from resolving each link
+// right now; a send with zero open requests is refused so the role never
+// gets pinged for nothing. The sent message is recorded like any team alert
+// (author defaults to "dashboard"; Slack passes the Slack username).
+async function sendAlert(client, { links, note, authorName, authorId } = {}) {
+  if (!db.isEnabled()) throw new Error("Database not configured");
+  const { sections, totalOpen, content } = await buildAlert({ links, note });
+  if (totalOpen === 0) {
+    throw new Error(
+      "No requests are currently open for proposal under these links — alert not sent",
+    );
+  }
   if (content.length > 2000) {
     throw new Error("Alert is longer than Discord's 2000-character limit — use fewer links");
   }
@@ -265,13 +275,18 @@ async function sendAlert(client, { links, note } = {}) {
   const result = await recordAlert({
     messageId: message.id,
     channelId: message.channelId,
-    authorId: client.user?.id,
-    authorName: "dashboard",
+    authorId: authorId || client.user?.id,
+    authorName: authorName || "dashboard",
     content,
     sentAt: new Date(message.createdTimestamp),
   });
   if (result && result.requestCount > 0) await message.react("📊").catch(() => {});
-  return { messageId: message.id, requestCount: result?.requestCount ?? 0, sections };
+  return {
+    messageId: message.id,
+    url: message.url,
+    requestCount: result?.requestCount ?? 0,
+    sections,
+  };
 }
 
 // Removes a tracked alert (its request rows cascade). Used by the dashboard
@@ -818,6 +833,7 @@ module.exports = {
   parseAlertLinks,
   resolveLink,
   recordAlert,
+  buildAlert,
   sendAlert,
   sendReminder,
   getReminderPreview,
