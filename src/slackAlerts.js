@@ -265,13 +265,15 @@ function buttonMessage(channel) {
   return {
     channel,
     text: "Send a proposer alert to the UMA Discord",
+    unfurl_links: false,
+    unfurl_media: false,
     blocks: [
       {
         type: "section",
         text: {
           type: "mrkdwn",
           text:
-            "*UMA proposer alerts*\nPaste explorer.uma.xyz links, preview the exact message, send — the bot pings @Proposooors in the UMA Discord's #proposal-alerts.",
+            "*UMA proposer alerts*\nPaste explorer.uma.xyz or Polymarket links (or event/market slugs), preview the exact message, send — the bot pings @Proposooors in the UMA Discord's #proposal-alerts.",
         },
       },
       {
@@ -337,6 +339,8 @@ async function finishSend(client, viewId, meta) {
         const posted = await slackApi("chat.postMessage", {
           channel: meta.channel,
           text: `:white_check_mark: <@${meta.userId}> sent a proposer alert to Discord — ${result.requestCount} open request(s). <${result.url}|View in Discord>`,
+          unfurl_links: false,
+          unfurl_media: false,
         });
         threadTs = posted.ts;
       } catch {} // bot not in the channel — the modal already confirmed
@@ -383,6 +387,8 @@ async function postUpdate(target, text) {
     channel: target.slack_channel_id,
     ...(target.slack_thread_ts ? { thread_ts: target.slack_thread_ts } : {}),
     text,
+    unfurl_links: false,
+    unfurl_media: false,
   });
 }
 
