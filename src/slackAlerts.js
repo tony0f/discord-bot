@@ -293,6 +293,32 @@ function buttonMessage(channel) {
 
 // ---- Flow steps ----------------------------------------------------------
 
+// Posts the entry-point button and deletes the previous button message in the
+// same channel — Slack only lets the bot delete its OWN messages, and channel
+// admins can't delete app messages, so the bot has to clean up after itself.
+// The last button's ts is remembered in settings (slack_button_ts:<channel>).
+async function postButtonMessage(channelId) {
+  const key = `slack_button_ts:${channelId}`;
+  let oldTs = null;
+  if (db.isEnabled()) {
+    try {
+      const res = await db.query(`SELECT value FROM settings WHERE key = $1`, [key]);
+      oldTs = res.rows[0]?.value || null;
+    } catch {}
+  }
+  const posted = await slackApi("chat.postMessage", buttonMessage(channelId));
+  if (oldTs) {
+    await slackApi("chat.delete", { channel: channelId, ts: oldTs }).catch((err) =>
+      console.warn(`${logPrefix} couldn't delete the previous button message: ${err.message}`),
+    );
+  }
+  if (db.isEnabled()) {
+    await db
+      .setSetting(key, posted.ts)
+      .catch((err) => console.error(`${logPrefix} saving button ts failed:`, err));
+  }
+}
+
 async function openForm(triggerId, meta) {
   await slackApi("views.open", { trigger_id: triggerId, view: formView(meta) });
 }
@@ -520,7 +546,7 @@ function registerRoutes(app, client) {
     if (sub === "button") {
       // Posts the persistent entry-point button (what external/Slack Connect
       // members use, since slash commands don't work for them).
-      slackApi("chat.postMessage", buttonMessage(channel_id))
+      postButtonMessage(channel_id)
         .then(() => console.log(`${logPrefix} button message posted by ${user_name}`))
         .catch((err) =>
           respondEphemeral(
@@ -528,6 +554,25 @@ function registerRoutes(app, client) {
             `:x: Couldn't post the button: ${err.message}. If I'm not in this channel yet, add me first (channel → Integrations → Add apps).`,
           ),
         );
+    } else if (sub.startsWith("delete")) {
+      // Deletes one of the bot's own messages by its Slack link — the escape
+      // hatch for app messages nobody (not even channel admins) can delete.
+      const m = String(text || "").match(/\/archives\/([A-Za-z0-9]+)\/p(\d{10})(\d{6})/);
+      if (!m) {
+        respondEphemeral(
+          response_url,
+          "Usage: `/proposer-alert delete <message link>` (right-click the message → Copy link).",
+        );
+      } else {
+        slackApi("chat.delete", { channel: m[1], ts: `${m[2]}.${m[3]}` })
+          .then(() => respondEphemeral(response_url, ":wastebasket: Message deleted."))
+          .catch((err) =>
+            respondEphemeral(
+              response_url,
+              `:x: Couldn't delete it: ${err.message} (I can only delete my own messages).`,
+            ),
+          );
+      }
     } else {
       openForm(trigger_id, { channel: channel_id }).catch((err) =>
         respondEphemeral(response_url, `:x: Couldn't open the form: ${err.message}`),
