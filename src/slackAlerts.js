@@ -91,41 +91,56 @@ function explorerSearchUrl(q) {
   return `https://explorer.uma.xyz/requests?q=${encodeURIComponent(q)}&status=all`;
 }
 
-// One input line → explorer URL (or null for blank lines).
-function identifierToExplorerUrl(line) {
+// One input line → explorer URL, or an error reason. Lee's rule: a line must
+// BE a market reference and nothing else — an explorer/Polymarket link or a
+// bare market/event slug or market ID. Anything with spaces, extra words, or
+// another site's URL is rejected, so no free-form context can ride along.
+function parseIdentifierLine(line) {
   const t = line.trim().replace(/[),.\]]+$/, "");
   if (!t) return null;
-  if (/explorer\.uma\.xyz\/requests\?/i.test(t)) return t;
+  if (/^https?:\/\/(?:www\.)?explorer\.uma\.xyz\/requests\?\S+$/i.test(t)) {
+    return { url: t };
+  }
   // Polymarket page → last path segment is the most specific slug
   // (event page → event slug, market page → market slug).
-  const pm = t.match(/polymarket\.com\/(?:event|market|sports)s?\/([^?\s#]+)/i);
+  const pm = t.match(
+    /^https?:\/\/(?:www\.)?polymarket\.com\/(?:event|market|sports)s?\/([^?\s#]+)(?:[?#]\S*)?$/i,
+  );
   if (pm) {
     const segs = pm[1].split("/").filter(Boolean);
-    return segs.length ? explorerSearchUrl(segs[segs.length - 1]) : null;
+    if (segs.length) return { url: explorerSearchUrl(segs[segs.length - 1]) };
   }
   if (/^https?:\/\//i.test(t)) {
-    // Any other URL (e.g. predict.fun): try its last path segment as a slug.
-    try {
-      const segs = new URL(t).pathname.split("/").filter(Boolean);
-      if (segs.length) return explorerSearchUrl(segs[segs.length - 1]);
-    } catch {}
-    return null;
+    if (/explorer\.uma\.xyz|polymarket\.com/i.test(t)) {
+      return { error: "that link has extra text around it or an unsupported format" };
+    }
+    return { error: "only explorer.uma.xyz/requests or polymarket.com links are allowed" };
   }
-  return explorerSearchUrl(t); // bare slug / market id / title search
+  if (/^[A-Za-z0-9][A-Za-z0-9._:-]{1,150}$/.test(t)) {
+    return { url: explorerSearchUrl(t) }; // bare market/event slug or market ID
+  }
+  return { error: "not a market slug or link — free text isn't allowed" };
 }
 
-// Multi-line input → deduped explorer URLs, one per line.
+// Multi-line input → deduped explorer URLs + per-line problems (1-based line
+// numbers, so the modal error can point at the offending line).
 function normalizeLinksInput(text) {
   const urls = [];
   const seen = new Set();
-  for (const line of String(text || "").split(/\n+/)) {
-    const url = identifierToExplorerUrl(line);
-    if (url && !seen.has(url)) {
-      seen.add(url);
-      urls.push(url);
-    }
-  }
-  return urls;
+  const problems = [];
+  String(text || "")
+    .split("\n")
+    .forEach((line, i) => {
+      const r = parseIdentifierLine(line);
+      if (!r) return; // blank line
+      if (r.error) {
+        problems.push(`line ${i + 1}: ${r.error}`);
+      } else if (!seen.has(r.url)) {
+        seen.add(r.url);
+        urls.push(r.url);
+      }
+    });
+  return { urls, problems };
 }
 
 // Short human label for an explorer link (its q= identifier, or "filter").
@@ -187,18 +202,6 @@ function formView(meta) {
               },
             },
           ],
-        },
-      },
-      {
-        type: "input",
-        block_id: "note",
-        optional: true,
-        label: { type: "plain_text", text: "Note (optional)" },
-        element: {
-          type: "plain_text_input",
-          action_id: "v",
-          max_length: 300,
-          placeholder: { type: "plain_text", text: "Shown at the top of the alert" },
         },
       },
     ],
@@ -558,28 +561,34 @@ function registerRoutes(app, client) {
 
       if (view.callback_id === "alert_form") {
         const linksText = view.state?.values?.links?.v?.value || "";
-        const userNote = view.state?.values?.note?.v?.value || "";
         const clarified = (view.state?.values?.flags?.v?.selected_options || []).some(
           (o) => o.value === "clarified",
         );
-        const urls = normalizeLinksInput(linksText);
+        const { urls, problems } = normalizeLinksInput(linksText);
+        // No free text allowed: any line that isn't a market reference blocks
+        // the whole submit (Lee's rule — the alert carries links, nothing else).
+        if (problems.length > 0) {
+          return res.json({
+            response_action: "errors",
+            errors: {
+              links: `Markets only — ${problems.slice(0, 2).join(" · ")}`.slice(0, 250),
+            },
+          });
+        }
         if (urls.length === 0 || alertTracker.parseAlertLinks(urls.join("\n")).length === 0) {
           return res.json({
             response_action: "errors",
             errors: {
-              links: "Nothing usable found — paste explorer/Polymarket links, slugs, or market IDs (one per line)",
+              links: "Nothing usable found — paste explorer/Polymarket links, or market/event slugs (one per line)",
             },
           });
         }
         meta.links = urls.join("\n");
-        meta.note = [
-          clarified
-            ? "⚠️ **Clarified by Polymarket** — check the updated market rules."
-            : "",
-          userNote.trim(),
-        ]
-          .filter(Boolean)
-          .join("\n");
+        // The only context an alert can carry is the standardized
+        // clarification line — never free-form text.
+        meta.note = clarified
+          ? "⚠️ **Clarified by Polymarket** — check the updated market rules."
+          : "";
         if (JSON.stringify(meta).length > 2900) {
           return res.json({
             response_action: "errors",
