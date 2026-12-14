@@ -20,6 +20,11 @@ const alertTracker = require("./alertTracker");
 const BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
 const SIGNING_SECRET = process.env.SLACK_SIGNING_SECRET;
 const ALERT_CHANNEL_ID = process.env.SLACK_ALERT_CHANNEL_ID || null;
+// Slack user IDs (comma/space separated) allowed to use admin subcommands
+// (delete). Empty → nobody.
+const ADMIN_USER_IDS = (process.env.SLACK_ADMIN_USER_IDS || "")
+  .split(/[\s,]+/)
+  .filter(Boolean);
 
 const logPrefix = "[Slack]";
 const MODAL_TITLE = { type: "plain_text", text: "New proposer alert" };
@@ -532,7 +537,7 @@ function registerRoutes(app, client) {
 
   app.post("/slack/commands", parser, (req, res) => {
     if (!verifySignature(req)) return res.status(401).send("bad signature");
-    const { text, trigger_id, channel_id, response_url, user_name } = req.body;
+    const { text, trigger_id, channel_id, response_url, user_name, user_id } = req.body;
 
     if (ALERT_CHANNEL_ID && channel_id !== ALERT_CHANNEL_ID) {
       return res.json({
@@ -557,6 +562,13 @@ function registerRoutes(app, client) {
     } else if (sub.startsWith("delete")) {
       // Deletes one of the bot's own messages by its Slack link — the escape
       // hatch for app messages nobody (not even channel admins) can delete.
+      // Restricted to SLACK_ADMIN_USER_IDS (empty → nobody).
+      if (!ADMIN_USER_IDS.includes(user_id)) {
+        return respondEphemeral(
+          response_url,
+          ":no_entry: Only the channel administrator can delete the bot's messages.",
+        );
+      }
       const m = String(text || "").match(/\/archives\/([A-Za-z0-9]+)\/p(\d{10})(\d{6})/);
       if (!m) {
         respondEphemeral(
