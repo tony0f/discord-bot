@@ -413,9 +413,10 @@ async function finishSend(client, viewId, meta) {
 
 // ---- Lifecycle notifications ----------------------------------------------
 // Runs each watcher cycle (right after the tracker's refresher updated the
-// alert_requests rows): closes the loop for alerts sent FROM Slack by posting
-// threaded updates under the original confirmation message — every dispute
-// (per round; rare and important), "all proposed", and "all settled".
+// alert_requests rows): closes the loop by posting threaded updates under the
+// Slack confirmation message (alerts sent FROM Slack) and reacting with the
+// status emoji on the Discord alert message (every tracked alert) — every
+// dispute (per round; rare and important), "all proposed", and "all settled".
 // Dedupe markers are written BEFORE posting, so a Slack hiccup can never
 // retry-spam a channel — a missed update is acceptable, a flood is not.
 
@@ -430,6 +431,7 @@ function fmtDuration(ms) {
 }
 
 async function postUpdate(target, text) {
+  if (!isEnabled() || !target.slack_channel_id) return; // not a Slack-origin alert
   await slackApi("chat.postMessage", {
     channel: target.slack_channel_id,
     ...(target.slack_thread_ts ? { thread_ts: target.slack_thread_ts } : {}),
@@ -445,7 +447,7 @@ async function postUpdate(target, text) {
 // reactions:write scope; failures (already_reacted, missing scope) are logged
 // once and never block the thread update.
 async function addStatusReaction(target, name) {
-  if (!target.slack_thread_ts) return;
+  if (!isEnabled() || !target.slack_channel_id || !target.slack_thread_ts) return;
   await slackApi("reactions.add", {
     channel: target.slack_channel_id,
     timestamp: target.slack_thread_ts,
@@ -457,15 +459,35 @@ async function addStatusReaction(target, name) {
   });
 }
 
-async function notifyLifecycle() {
-  if (!isEnabled() || !db.isEnabled()) return;
+// Same status emoji on the DISCORD alert message in #proposal-alerts, for
+// EVERY tracked alert (Slack, dashboard or team-posted) — the channel shows
+// each alert's state at a glance.
+async function reactDiscord(client, target, emoji) {
+  if (!client || !target.discord_channel_id || !target.discord_message_id) return;
+  try {
+    const channel = await client.channels.fetch(target.discord_channel_id);
+    const message = await channel.messages.fetch(target.discord_message_id);
+    await message.react(emoji);
+  } catch (err) {
+    console.warn(`${logPrefix} Discord reaction ${emoji} failed:`, err.message);
+  }
+}
+
+async function notifyLifecycle(client) {
+  if (!db.isEnabled()) return;
+
+  // Covers EVERY alert from the last 14 days (the window keeps the backfilled
+  // history from triggering a reaction avalanche): Slack-origin alerts get the
+  // threaded updates + Slack reactions, and ALL alerts get the status emoji
+  // on their Discord message. One marker set drives both.
 
   // 1. Disputes — one notice per disputed round.
   const disputes = await db.query(
-    `SELECT ar.id, ar.title, ar.market_slug, pa.slack_channel_id, pa.slack_thread_ts
+    `SELECT ar.id, ar.title, ar.market_slug, pa.slack_channel_id, pa.slack_thread_ts,
+            pa.message_id AS discord_message_id, pa.channel_id AS discord_channel_id
      FROM alert_requests ar
      JOIN proposer_alerts pa ON pa.id = ar.alert_id
-     WHERE pa.slack_channel_id IS NOT NULL
+     WHERE pa.sent_at > now() - interval '14 days'
        AND ar.dispute_time IS NOT NULL
        AND ar.slack_dispute_notified_at IS NULL
      ORDER BY ar.dispute_time
@@ -484,17 +506,19 @@ async function notifyLifecycle() {
       `:scales: A proposal from this alert was *disputed*: <${url}|${escapeMrkdwn(label)}> — it now goes through UMA's dispute resolution.`,
     ).catch((err) => console.error(`${logPrefix} dispute notice failed:`, err.message));
     await addStatusReaction(row, "scales");
+    await reactDiscord(client, row, "⚖️");
   }
 
   // 2. Fully proposed — every tracked round proposed (or otherwise closed).
   const proposed = await db.query(
     `SELECT pa.id, pa.sent_at, pa.slack_channel_id, pa.slack_thread_ts,
+            pa.message_id AS discord_message_id, pa.channel_id AS discord_channel_id,
             COUNT(*)::int AS total,
             COUNT(*) FILTER (WHERE ar.proposal_time IS NOT NULL)::int AS proposed,
             MAX(ar.proposal_time) AS last_proposal
      FROM proposer_alerts pa
      JOIN alert_requests ar ON ar.alert_id = pa.id
-     WHERE pa.slack_channel_id IS NOT NULL
+     WHERE pa.sent_at > now() - interval '14 days'
        AND pa.slack_notified_proposed_at IS NULL
      GROUP BY pa.id
      HAVING COUNT(*) FILTER (
@@ -522,16 +546,18 @@ async function notifyLifecycle() {
       `:white_check_mark: All *${row.proposed}/${row.total}* requests from this alert have been proposed${took}${partial}.`,
     ).catch((err) => console.error(`${logPrefix} proposed notice failed:`, err.message));
     await addStatusReaction(row, "white_check_mark");
+    await reactDiscord(client, row, "✅");
   }
 
   // 3. Fully settled — the loop is closed.
   const settled = await db.query(
     `SELECT pa.id, pa.slack_channel_id, pa.slack_thread_ts,
+            pa.message_id AS discord_message_id, pa.channel_id AS discord_channel_id,
             COUNT(*)::int AS total,
             COUNT(*) FILTER (WHERE ar.dispute_time IS NOT NULL)::int AS disputed
      FROM proposer_alerts pa
      JOIN alert_requests ar ON ar.alert_id = pa.id
-     WHERE pa.slack_channel_id IS NOT NULL
+     WHERE pa.sent_at > now() - interval '14 days'
        AND pa.slack_notified_settled_at IS NULL
      GROUP BY pa.id
      HAVING COUNT(*) FILTER (
@@ -552,6 +578,7 @@ async function notifyLifecycle() {
       `:checkered_flag: All *${row.total}* requests from this alert have settled${disputedNote} — cycle closed.`,
     ).catch((err) => console.error(`${logPrefix} settled notice failed:`, err.message));
     await addStatusReaction(row, "checkered_flag");
+    await reactDiscord(client, row, "🏁");
   }
 }
 

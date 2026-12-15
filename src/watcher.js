@@ -499,7 +499,7 @@ async function runCycle(client) {
 
     // 3c. Slack lifecycle updates for alerts sent from Slack (proposed /
     //     disputed / settled, threaded under the confirmation message).
-    await slackAlerts.notifyLifecycle().catch((err) => {
+    await slackAlerts.notifyLifecycle(client).catch((err) => {
       console.error(`${logPrefix} Slack lifecycle notifications failed:`, err);
     });
 
