@@ -326,7 +326,12 @@ async function handleMessage(client, message) {
       total += 1;
       reasons.push("joined the server less than 14 days ago");
     }
-    const count = await getActivityCount(message.author.id);
+    // History counting starts when this feature ships, so an old quiet member
+    // would also show 0 — only trust the signal for recent joiners (scammers
+    // always are; member.joinedTimestamp survives tracking gaps).
+    const recentJoiner =
+      member?.joinedTimestamp && Date.now() - member.joinedTimestamp < 90 * 24 * 60 * 60 * 1000;
+    const count = recentJoiner ? await getActivityCount(message.author.id) : null;
     if (count !== null && count <= 3) {
       total += 2;
       reasons.push(`almost no message history here (${count} known message${count === 1 ? "" : "s"})`);
