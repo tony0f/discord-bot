@@ -153,19 +153,36 @@ function evaluate(content) {
   const lower = text.toLowerCase();
   const reasons = [];
   let score = 0;
-  const hasUrl = URL_RE.test(text);
+
+  // Raiders split links across quoted lines and swap in lookalike dots
+  // ("rdapp。com/invite\…") to beat URL regexes — collapse whitespace,
+  // markdown/quote characters and dot homoglyphs, and check both forms.
+  const collapsed = lower
+    .replace(/[\s>*_`|]+/g, "")
+    .replace(/[。．｡]/g, ".")
+    .replace(/\\/g, "/");
+  const hasUrl = URL_RE.test(text) || /https?:\/\//.test(collapsed);
 
   if (INVITE_RE.test(text)) {
     score += 3;
     reasons.push("Discord invite link");
+  } else if (INVITE_RE.test(collapsed)) {
+    score += 4; // obfuscation is itself a tell — no legit reason to split a link
+    reasons.push("split/obfuscated Discord invite link");
   }
   if (X_I_RE.test(text)) {
     score += 3;
     reasons.push("anonymous x.com/i/… link (hides the account)");
+  } else if (X_I_RE.test(collapsed)) {
+    score += 4;
+    reasons.push("split/obfuscated x.com/i/… link");
   }
   if (TELEGRAM_RE.test(text)) {
     score += 2;
     reasons.push("Telegram link");
+  } else if (TELEGRAM_RE.test(collapsed)) {
+    score += 3;
+    reasons.push("split/obfuscated Telegram link");
   }
   const baits = BAIT_PHRASES.filter((p) => lower.includes(p));
   if (baits.length > 0) {
