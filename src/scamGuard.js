@@ -290,6 +290,34 @@ async function postLogEmbed(client, { message, score, reasons, action }) {
   }
 }
 
+// Public warning posted in the channel where a scam was removed, so whoever
+// was reading the chat right then knows what just happened. One per channel
+// per 10 min (a raid burst triggers it once), auto-deleted after 30 min.
+const WARNING_COOLDOWN_MS = 10 * 60 * 1000;
+const WARNING_TTL_MS = 30 * 60 * 1000;
+const lastWarningAt = new Map(); // channelId -> ts
+
+const SCAM_WARNING_TEXT = [
+  "🚨 **SCAM ALERT — message removed** 🚨",
+  'Scammers impersonate "support" and post fake links here. Protect yourself:',
+  "• The UMA/Risk Labs team **never DMs first**.",
+  "• **No tickets or support exist outside this server's official channels.**",
+  "• Never connect your wallet from a link in chat.",
+  "Stay safe. If a message looks like support bait — it's a scam. Don't click, just report it.",
+].join("\n");
+
+async function postChannelWarning(message) {
+  const now = Date.now();
+  if (now - (lastWarningAt.get(message.channelId) || 0) < WARNING_COOLDOWN_MS) return;
+  lastWarningAt.set(message.channelId, now);
+  try {
+    const warning = await message.channel.send(SCAM_WARNING_TEXT);
+    setTimeout(() => warning.delete().catch(() => {}), WARNING_TTL_MS);
+  } catch (err) {
+    console.error(`${logPrefix} couldn't post the channel warning:`, err.message);
+  }
+}
+
 // Delete + timeout one message's author. Returns a short action description.
 async function enforceOn(message, reasonText) {
   const actions = [];
@@ -400,6 +428,7 @@ async function handleMessage(client, message) {
   let action = "monitor";
   if (cfg.mode === "enforce") {
     action = await enforceOn(message, reasonText);
+    await postChannelWarning(message);
   }
   await postLogEmbed(client, { message, score: total, reasons, action });
   await logToDb([
@@ -421,6 +450,7 @@ async function handleMessage(client, message) {
         const ch = await client.channels.fetch(copy.channelId);
         const msg = await ch.messages.fetch(copy.messageId);
         const copyAction = await enforceOn(msg, `${reasonText} (earlier copy of the same burst)`);
+        await postChannelWarning(msg); // no-op if this channel was warned < 10 min ago
         await postLogEmbed(client, {
           message: msg,
           score: total,
