@@ -43,7 +43,16 @@ module.exports = {
     poll_interval_minutes: "5",
     dashboard_channel_id: "",
     dashboard_message_id: "",
+    // Scam guard (managed via /scam-admin): off | monitor | enforce, and the
+    // monitored channels (General, Market chat, Voting discussion, Report
+    // bugs, Dev questions by default)
+    scam_mode: "enforce",
+    scam_channels:
+      "718590743937024035,1251904683606282270,719352532354465833,954362723267915776,718591751543062548",
   },
+
+  // Scam guard: channel where detections are reported (#scam-log)
+  SCAM_LOG_CHANNEL_ID: process.env.SCAM_LOG_CHANNEL_ID || "1582385504869949591",
 
   // Proposer-alerts tracker: #proposal-alerts messages with explorer.uma.xyz
   // links are recorded and followed through proposal/settlement via the

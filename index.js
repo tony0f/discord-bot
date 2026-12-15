@@ -2,6 +2,7 @@ const { Client, GatewayIntentBits, Partials } = require("discord.js");
 const { DISCORD_TOKEN } = require("./src/config");
 const db = require("./src/db");
 const disputeMonitor = require("./src/disputeMonitor");
+const scamGuard = require("./src/scamGuard");
 const watcher = require("./src/watcher");
 const ticketKeeper = require("./src/ticketKeeper");
 const alertTracker = require("./src/alertTracker");
@@ -19,6 +20,9 @@ const client = new Client({
 });
 
 client.on("messageCreate", (message) => {
+  scamGuard.handleMessage(client, message).catch((err) => {
+    console.error("[Scam Guard] Unhandled error:", err);
+  });
   disputeMonitor.handleMessage(client, message).catch((err) => {
     console.error("[Dispute Monitor] Unhandled error:", err);
   });

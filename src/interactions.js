@@ -16,6 +16,7 @@ const db = require("./db");
 const pm = require("./polymarket");
 const pr = require("./proposalRequests");
 const erSearch = require("./erSearch");
+const scamGuard = require("./scamGuard");
 const { buildRequestEmbed, buildDashboardEmbed } = require("./embeds");
 const { refreshDashboard } = require("./watcher");
 const {
@@ -1118,6 +1119,9 @@ async function handleInteraction(interaction) {
       }
       if (commandName === "er-search") {
         return handleErSearch(interaction);
+      }
+      if (commandName === "scam-admin") {
+        return scamGuard.handleAdmin(interaction);
       }
       return;
     }

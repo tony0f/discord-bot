@@ -214,6 +214,31 @@ async function createSchema() {
      ON alert_requests (last_checked) WHERE settlement_time IS NULL;`,
   );
 
+  // Scam guard: per-user message counts (the "scammers never chat" signal)
+  // and the log of every detection (fuels the #scam-log embeds / future UI)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS user_activity (
+      user_id TEXT PRIMARY KEY,
+      messages INTEGER NOT NULL DEFAULT 0,
+      first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+      last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS scam_log (
+      id SERIAL PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      username TEXT,
+      channel_id TEXT,
+      message_id TEXT,
+      content TEXT,
+      reasons TEXT,
+      score INTEGER,
+      action TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `);
+
   // Only one active (pending/proposed) request per market — first come, first served
   await pool.query(`
     CREATE UNIQUE INDEX IF NOT EXISTS uniq_active_market

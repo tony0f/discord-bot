@@ -227,6 +227,66 @@ const adminCommand = new SlashCommandBuilder()
       ),
   );
 
+const scamAdminCommand = new SlashCommandBuilder()
+  .setName("scam-admin")
+  .setDescription("Manage the scam-message guard (channels, mode, rule testing).")
+  .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+  .addSubcommand((sub) =>
+    sub.setName("view").setDescription("View mode and monitored channels."),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("mode")
+      .setDescription("Set the guard mode.")
+      .addStringOption((opt) =>
+        opt
+          .setName("mode")
+          .setDescription("off = disabled, monitor = log only, enforce = delete + 1h timeout.")
+          .setRequired(true)
+          .addChoices(
+            { name: "enforce (delete + timeout)", value: "enforce" },
+            { name: "monitor (log only, no deletions)", value: "monitor" },
+            { name: "off", value: "off" },
+          ),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("add_channel")
+      .setDescription("Start monitoring a channel.")
+      .addChannelOption((opt) =>
+        opt
+          .setName("channel")
+          .setDescription("Channel to monitor (threads under it are covered too).")
+          .addChannelTypes(ChannelType.GuildText)
+          .setRequired(true),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("remove_channel")
+      .setDescription("Stop monitoring a channel.")
+      .addChannelOption((opt) =>
+        opt
+          .setName("channel")
+          .setDescription("Channel to stop monitoring.")
+          .addChannelTypes(ChannelType.GuildText)
+          .setRequired(true),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("test")
+      .setDescription("Test a message against the scam rules (nothing is deleted).")
+      .addStringOption((opt) =>
+        opt
+          .setName("text")
+          .setDescription("The message text to evaluate.")
+          .setMaxLength(1000)
+          .setRequired(true),
+      ),
+  );
+
 const commands = [
   requestCommand.toJSON(),
   myStatsCommand.toJSON(),
@@ -236,6 +296,7 @@ const commands = [
   reportCommand.toJSON(),
   erSearchCommand.toJSON(),
   adminCommand.toJSON(),
+  scamAdminCommand.toJSON(),
 ];
 
 const rest = new REST({ version: "10" }).setToken(DISCORD_TOKEN);

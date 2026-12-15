@@ -1,0 +1,480 @@
+// Scam-message guard: watches a configurable set of channels and deletes the
+// classic raid/phishing messages the moment they land (fake "support" bait +
+// a discord invite or anonymous x.com/i/ link, posted by throwaway accounts).
+// Mee6 misses many of these; this is the server-specific safety net.
+//
+// Detection is a SCORE over several signals — no single signal deletes:
+//   hard signals: discord invite (+3), x.com|twitter.com/i/… link (+3),
+//     t.me link (+2), support-bait phrases (+2 each, cap 4), raid-style
+//     decoration like "– ◆ –" (+2), arrow emoji pointing at a link (+1),
+//     message that starts by pinging a user and carries a link (+1)
+//   user context (only when hard signals already scored >= 2): account
+//     < 30 days (+1), joined the server < 14 days ago (+1), little to no
+//     message history in the server (+2 / +1) — scammers post 1-2 scam
+//     messages and nothing else, real users (even new ones) chat.
+//   burst: the same >= 30-char message with a link posted by 2+ DIFFERENT
+//     users within 15 min is a raid signature — all copies are removed,
+//     including the earlier ones already posted.
+// Threshold: 5. Exempt always: bots, ADMIN_USER_IDS, Risk Labs role, anyone
+// with Manage Messages.
+//
+// Action (mode "enforce"): delete + 1h timeout + embed in #scam-log + a
+// scam_log DB row. Mode "monitor": only the embed ("would delete"), nothing
+// touched. Mode "off": nothing. Managed via /scam-admin (channels too).
+//
+// Message history lives in user_activity (one row per user, counted for
+// EVERY guild message, buffered in memory and flushed once a minute).
+const { EmbedBuilder, PermissionsBitField, MessageFlags } = require("discord.js");
+const db = require("./db");
+const {
+  SCAM_LOG_CHANNEL_ID,
+  RISK_LABS_ROLE_ID,
+  ADMIN_USER_IDS,
+  DEFAULT_SETTINGS,
+} = require("./config");
+
+const logPrefix = "[Scam Guard]";
+const SCORE_THRESHOLD = 5;
+const TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
+const BURST_WINDOW_MS = 15 * 60 * 1000;
+
+const INVITE_RE = /(?:discord\.gg|discord(?:app)?\.com\/invite)\/[\w-]+/i;
+const X_I_RE = /(?:^|\W)(?:x|twitter)\.com\/i\//i; // /i/ hides the account
+const TELEGRAM_RE = /\bt\.me\//i;
+const URL_RE = /(?:https?:\/\/|www\.)\S+/i;
+const DECOR_RE = /[-–—=_]\s*[◆✦♦✧★✪]\s*[-–—=_]/;
+const ARROW_RE = /[👇👆👉⬇↙⤵]/u;
+
+const BAIT_PHRASES = [
+  "share your question",
+  "using the option below",
+  "option below",
+  "open a ticket",
+  "create a ticket",
+  "submit a ticket",
+  "raise a ticket",
+  "contact support",
+  "support team",
+  "talk to uma",
+  "dm me",
+  "message me",
+  "get help below",
+  "reach out below",
+  "for assistance",
+];
+
+// ---- Runtime config (settings table, cached) -------------------------------
+
+let cfgCache = null;
+let cfgCacheAt = 0;
+
+async function getConfig() {
+  const now = Date.now();
+  if (cfgCache && now - cfgCacheAt < 60 * 1000) return cfgCache;
+  let s = DEFAULT_SETTINGS;
+  if (db.isEnabled()) {
+    try {
+      s = await db.getSettings();
+    } catch (err) {
+      console.error(`${logPrefix} settings read failed:`, err.message);
+    }
+  }
+  cfgCache = {
+    mode: s.scam_mode || "enforce",
+    channels: String(s.scam_channels || "")
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean),
+  };
+  cfgCacheAt = now;
+  return cfgCache;
+}
+
+function bustConfigCache() {
+  cfgCache = null;
+}
+
+// ---- Per-user message-count tracking ---------------------------------------
+// Buffered in memory, flushed to user_activity once a minute so busy channels
+// don't cost one DB write per message.
+
+const activityBuffer = new Map(); // userId -> messages since last flush
+let flushTimer = null;
+
+function trackActivity(userId) {
+  activityBuffer.set(userId, (activityBuffer.get(userId) || 0) + 1);
+  if (!flushTimer) {
+    flushTimer = setInterval(() => {
+      flushActivity().catch((err) =>
+        console.error(`${logPrefix} activity flush failed:`, err.message),
+      );
+    }, 60 * 1000);
+  }
+}
+
+async function flushActivity() {
+  if (!db.isEnabled() || activityBuffer.size === 0) return;
+  const entries = [...activityBuffer.entries()];
+  activityBuffer.clear();
+  for (const [userId, n] of entries) {
+    await db
+      .query(
+        `INSERT INTO user_activity (user_id, messages) VALUES ($1, $2)
+         ON CONFLICT (user_id)
+         DO UPDATE SET messages = user_activity.messages + $2, last_seen = now()`,
+        [userId, n],
+      )
+      .catch((err) => console.error(`${logPrefix} activity upsert failed:`, err.message));
+  }
+}
+
+// Total known messages for the user (DB + unflushed buffer, which already
+// includes the message being evaluated). null = unknown (DB down/disabled).
+async function getActivityCount(userId) {
+  if (!db.isEnabled()) return null;
+  try {
+    const res = await db.query(`SELECT messages FROM user_activity WHERE user_id = $1`, [
+      userId,
+    ]);
+    return (res.rows[0]?.messages || 0) + (activityBuffer.get(userId) || 0);
+  } catch {
+    return null;
+  }
+}
+
+// ---- Content scoring -------------------------------------------------------
+
+function evaluate(content) {
+  const text = String(content || "");
+  const lower = text.toLowerCase();
+  const reasons = [];
+  let score = 0;
+  const hasUrl = URL_RE.test(text);
+
+  if (INVITE_RE.test(text)) {
+    score += 3;
+    reasons.push("Discord invite link");
+  }
+  if (X_I_RE.test(text)) {
+    score += 3;
+    reasons.push("anonymous x.com/i/… link (hides the account)");
+  }
+  if (TELEGRAM_RE.test(text)) {
+    score += 2;
+    reasons.push("Telegram link");
+  }
+  const baits = BAIT_PHRASES.filter((p) => lower.includes(p));
+  if (baits.length > 0) {
+    score += Math.min(baits.length * 2, 4);
+    reasons.push(`support-bait phrasing ("${baits.slice(0, 2).join('", "')}")`);
+  }
+  if (DECOR_RE.test(text)) {
+    score += 2;
+    reasons.push("raid-style decoration (– ◆ –)");
+  }
+  if (hasUrl && ARROW_RE.test(text)) {
+    score += 1;
+    reasons.push("arrow emoji pointing at a link");
+  }
+  if (hasUrl && /^<@!?\d+>/.test(text.trim())) {
+    score += 1;
+    reasons.push("starts by pinging a user, carries a link");
+  }
+  return { score, reasons, hasUrl };
+}
+
+// ---- Duplicate-burst detection ---------------------------------------------
+// Raid bots post the exact same message from several throwaway accounts.
+// Returns the EARLIER copies (other users, last 15 min) when this message is
+// part of such a burst, so they can be cleaned up too.
+
+const recentMessages = new Map(); // normalized content -> [{userId, channelId, messageId, ts}]
+
+function burstCheck(message, hasUrl) {
+  const norm = String(message.content || "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!hasUrl || norm.length < 30) return null;
+  const now = Date.now();
+  for (const [key, entries] of recentMessages) {
+    const kept = entries.filter((e) => now - e.ts < BURST_WINDOW_MS);
+    if (kept.length === 0) recentMessages.delete(key);
+    else recentMessages.set(key, kept);
+  }
+  const entries = recentMessages.get(norm) || [];
+  const priorByOthers = entries.filter((e) => e.userId !== message.author.id);
+  entries.push({
+    userId: message.author.id,
+    channelId: message.channelId,
+    messageId: message.id,
+    ts: now,
+  });
+  recentMessages.set(norm, entries);
+  return priorByOthers.length > 0 ? priorByOthers : null;
+}
+
+// ---- Actions ---------------------------------------------------------------
+
+function truncate(text, max) {
+  const t = String(text || "");
+  return t.length <= max ? t : t.slice(0, max - 1) + "…";
+}
+
+async function logToDb(row) {
+  if (!db.isEnabled()) return;
+  await db
+    .query(
+      `INSERT INTO scam_log (user_id, username, channel_id, message_id, content, reasons, score, action)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      row,
+    )
+    .catch((err) => console.error(`${logPrefix} scam_log insert failed:`, err.message));
+}
+
+async function postLogEmbed(client, { message, score, reasons, action }) {
+  try {
+    const channel = await client.channels.fetch(SCAM_LOG_CHANNEL_ID);
+    const embed = new EmbedBuilder()
+      .setColor(action === "monitor" ? 0xfaa61a : 0xed4245)
+      .setTitle(action === "monitor" ? "👀 Scam detected (monitor mode — not deleted)" : "🛡️ Scam message deleted")
+      .setDescription(
+        "```\n" + truncate(String(message.content || "").replace(/`/g, "'"), 1000) + "\n```",
+      )
+      .addFields(
+        {
+          name: "User",
+          value: `<@${message.author.id}> (\`${message.author.tag}\` · ${message.author.id})`,
+          inline: false,
+        },
+        { name: "Channel", value: `<#${message.channelId}>`, inline: true },
+        { name: "Score", value: `${score} (threshold ${SCORE_THRESHOLD})`, inline: true },
+        { name: "Why", value: truncate(reasons.map((r) => `• ${r}`).join("\n"), 1024), inline: false },
+        {
+          name: "Action",
+          value: action === "monitor" ? "None (monitor mode)" : action,
+          inline: false,
+        },
+      )
+      .setTimestamp(new Date());
+    await channel.send({ embeds: [embed] });
+  } catch (err) {
+    console.error(`${logPrefix} couldn't post to scam-log:`, err.message);
+  }
+}
+
+// Delete + timeout one message's author. Returns a short action description.
+async function enforceOn(message, reasonText) {
+  const actions = [];
+  try {
+    await message.delete();
+    actions.push("deleted");
+  } catch (err) {
+    actions.push(`delete FAILED (${err.message})`);
+  }
+  try {
+    const member =
+      message.member || (await message.guild.members.fetch(message.author.id));
+    await member.timeout(TIMEOUT_MS, `Scam auto-detection: ${truncate(reasonText, 400)}`);
+    actions.push("1h timeout");
+  } catch (err) {
+    actions.push(`timeout FAILED (${err.message})`);
+  }
+  return actions.join(" + ");
+}
+
+// ---- Main listener ---------------------------------------------------------
+
+async function handleMessage(client, message) {
+  if (!message.guild || message.author?.bot || message.system) return;
+
+  // Count every human guild message — the activity signal needs the full
+  // picture, not just the monitored channels.
+  trackActivity(message.author.id);
+
+  const cfg = await getConfig();
+  if (cfg.mode === "off") return;
+  const parentId = message.channel?.parentId || null;
+  if (!cfg.channels.includes(message.channelId) && !(parentId && cfg.channels.includes(parentId)))
+    return;
+
+  // Hard exemptions: staff and anyone who can moderate.
+  if (ADMIN_USER_IDS.includes(message.author.id)) return;
+  const member = message.member;
+  if (member?.permissions?.has(PermissionsBitField.Flags.ManageMessages)) return;
+  if (member?.roles?.cache?.has(RISK_LABS_ROLE_ID)) return;
+
+  const { score, reasons, hasUrl } = evaluate(message.content);
+  let total = score;
+
+  const priorCopies = burstCheck(message, hasUrl);
+  if (priorCopies && score >= 2) {
+    total = Math.max(total + 3, SCORE_THRESHOLD);
+    reasons.push(`identical message posted by ${priorCopies.length + 1} different accounts`);
+  }
+
+  // User context only sharpens an already-suspicious message, and only when
+  // it carries a link — a scam without its payload link harms nobody, and
+  // this keeps a link-less newcomer question from ever reaching the threshold.
+  if (score >= 2 && hasUrl && total < SCORE_THRESHOLD + 2) {
+    const accountAge = Date.now() - message.author.createdTimestamp;
+    if (accountAge < 30 * 24 * 60 * 60 * 1000) {
+      total += 1;
+      reasons.push("account younger than 30 days");
+    }
+    if (member?.joinedTimestamp && Date.now() - member.joinedTimestamp < 14 * 24 * 60 * 60 * 1000) {
+      total += 1;
+      reasons.push("joined the server less than 14 days ago");
+    }
+    const count = await getActivityCount(message.author.id);
+    if (count !== null && count <= 3) {
+      total += 2;
+      reasons.push(`almost no message history here (${count} known message${count === 1 ? "" : "s"})`);
+    } else if (count !== null && count <= 10) {
+      total += 1;
+      reasons.push(`little message history here (${count} known messages)`);
+    }
+  }
+
+  if (total < SCORE_THRESHOLD) return;
+
+  const reasonText = reasons.join("; ");
+  console.log(
+    `${logPrefix} ${cfg.mode === "enforce" ? "removing" : "flagging"} message from ${message.author.tag} in #${message.channel?.name} (score ${total}): ${reasonText}`,
+  );
+
+  let action = "monitor";
+  if (cfg.mode === "enforce") {
+    action = await enforceOn(message, reasonText);
+  }
+  await postLogEmbed(client, { message, score: total, reasons, action });
+  await logToDb([
+    message.author.id,
+    message.author.tag,
+    message.channelId,
+    message.id,
+    truncate(message.content, 2000),
+    truncate(reasonText, 1000),
+    total,
+    action,
+  ]);
+
+  // Burst cleanup: also remove the earlier copies posted by other accounts
+  // (they slipped through because they were first).
+  if (cfg.mode === "enforce" && priorCopies) {
+    for (const copy of priorCopies) {
+      try {
+        const ch = await client.channels.fetch(copy.channelId);
+        const msg = await ch.messages.fetch(copy.messageId);
+        const copyAction = await enforceOn(msg, `${reasonText} (earlier copy of the same burst)`);
+        await postLogEmbed(client, {
+          message: msg,
+          score: total,
+          reasons: [...reasons, "earlier copy of the same burst"],
+          action: copyAction,
+        });
+        await logToDb([
+          msg.author.id,
+          msg.author.tag,
+          msg.channelId,
+          msg.id,
+          truncate(msg.content, 2000),
+          "earlier copy of the same burst",
+          total,
+          copyAction,
+        ]);
+      } catch {} // already deleted or inaccessible — fine
+    }
+  }
+}
+
+// ---- /scam-admin -----------------------------------------------------------
+
+function hasAccess(member) {
+  return (
+    ADMIN_USER_IDS.includes(member.id) ||
+    member.permissions.has(PermissionsBitField.Flags.Administrator) ||
+    member.roles.cache.has(RISK_LABS_ROLE_ID)
+  );
+}
+
+async function handleAdmin(interaction) {
+  if (!hasAccess(interaction.member)) {
+    return interaction.reply({
+      content: "⛔ This command requires Administrator permissions or the Risk Labs role.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+  const sub = interaction.options.getSubcommand();
+
+  if (sub === "view") {
+    const cfg = await getConfig();
+    const channels = cfg.channels.length
+      ? cfg.channels.map((id) => `<#${id}>`).join(", ")
+      : "*none*";
+    return interaction.reply({
+      content:
+        `**Scam guard**\n` +
+        `- Mode: **${cfg.mode}**\n` +
+        `- Monitored channels: ${channels}\n` +
+        `- Log channel: <#${SCAM_LOG_CHANNEL_ID}>\n` +
+        `- Action: delete + 1h timeout (threshold ${SCORE_THRESHOLD})`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (sub === "test") {
+    const text = interaction.options.getString("text");
+    const { score, reasons } = evaluate(text);
+    const verdict =
+      score >= SCORE_THRESHOLD
+        ? `🛡️ **Would be deleted** (score ${score} ≥ ${SCORE_THRESHOLD})`
+        : score >= 2
+          ? `⚠️ Suspicious but below the threshold (score ${score} < ${SCORE_THRESHOLD}) — user-context bonuses (new account, no history) could push it over`
+          : `✅ Clean (score ${score})`;
+    return interaction.reply({
+      content:
+        `${verdict}\n` +
+        (reasons.length ? reasons.map((r) => `• ${r}`).join("\n") : "*no signals matched*"),
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (!db.isEnabled()) {
+    return interaction.reply({
+      content: "⚠️ Settings can't be changed: the database is not configured.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (sub === "mode") {
+    const mode = interaction.options.getString("mode");
+    await db.setSetting("scam_mode", mode);
+    bustConfigCache();
+    return interaction.reply({
+      content: `✅ Scam guard mode set to **${mode}**.`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (sub === "add_channel" || sub === "remove_channel") {
+    const channel = interaction.options.getChannel("channel");
+    const cfg = await getConfig();
+    let channels = cfg.channels;
+    if (sub === "add_channel") {
+      if (!channels.includes(channel.id)) channels = [...channels, channel.id];
+    } else {
+      channels = channels.filter((id) => id !== channel.id);
+    }
+    await db.setSetting("scam_channels", channels.join(","));
+    bustConfigCache();
+    return interaction.reply({
+      content:
+        `✅ ${sub === "add_channel" ? "Now monitoring" : "Stopped monitoring"} <#${channel.id}>.\n` +
+        `Monitored: ${channels.length ? channels.map((id) => `<#${id}>`).join(", ") : "*none*"}`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+}
+
+module.exports = { handleMessage, handleAdmin, evaluate, flushActivity };
