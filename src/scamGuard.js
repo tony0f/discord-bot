@@ -61,6 +61,10 @@ const BAIT_PHRASES = [
   "get help below",
   "reach out below",
   "for assistance",
+  "will assist you",
+  "admin will assist",
+  "appropriate thread",
+  "move this discussion",
 ];
 
 // ---- Runtime config (settings table, cached) -------------------------------
@@ -189,6 +193,12 @@ function evaluate(content) {
 // part of such a burst, so they can be cleaned up too.
 
 const recentMessages = new Map(); // normalized content -> [{userId, channelId, messageId, ts}]
+
+// Accounts with a recent detection: scammers post in pairs (the link message,
+// then an "open a ticket" ping seconds later — sometimes before the timeout
+// lands), so a fresh offender's next suspicious message gets +3.
+const OFFENDER_WINDOW_MS = 10 * 60 * 1000;
+const recentOffenders = new Map(); // userId -> ts of last detection
 
 function burstCheck(message, hasUrl) {
   const norm = String(message.content || "")
@@ -341,7 +351,16 @@ async function handleMessage(client, message) {
     }
   }
 
+  const flaggedAt = recentOffenders.get(message.author.id);
+  if (flaggedAt && Date.now() - flaggedAt > OFFENDER_WINDOW_MS)
+    recentOffenders.delete(message.author.id);
+  else if (flaggedAt && score >= 2) {
+    total += 3;
+    reasons.push("this account was already flagged for scam minutes ago");
+  }
+
   if (total < SCORE_THRESHOLD) return;
+  recentOffenders.set(message.author.id, Date.now());
 
   const reasonText = reasons.join("; ");
   console.log(
