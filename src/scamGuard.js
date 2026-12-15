@@ -302,8 +302,21 @@ async function enforceOn(message, reasonText) {
   try {
     const member =
       message.member || (await message.guild.members.fetch(message.author.id));
-    await member.timeout(TIMEOUT_MS, `Scam auto-detection: ${truncate(reasonText, 400)}`);
-    actions.push("1h timeout");
+    // moderatable = bot has Timeout Members AND its highest role sits above
+    // the target's — diagnose which one is missing instead of a bare
+    // "Missing Permissions".
+    if (!member.moderatable) {
+      const me = message.guild.members.me;
+      const hasPerm = me?.permissions?.has(PermissionsBitField.Flags.ModerateMembers);
+      actions.push(
+        !hasPerm
+          ? "timeout SKIPPED — the bot's role lacks Timeout Members at server level"
+          : `timeout SKIPPED — role hierarchy: the bot's top role "${me.roles.highest.name}" is not above the user's "${member.roles.highest.name}" (drag the bot's role higher)`,
+      );
+    } else {
+      await member.timeout(TIMEOUT_MS, `Scam auto-detection: ${truncate(reasonText, 400)}`);
+      actions.push("1h timeout");
+    }
   } catch (err) {
     actions.push(`timeout FAILED (${err.message})`);
   }
