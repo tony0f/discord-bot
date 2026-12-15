@@ -234,13 +234,31 @@ async function buildAlert({ links, note } = {}) {
   const sections = [];
   for (const link of parsed) {
     const { matched } = await resolveLink(link, now);
-    sections.push({ url: link.url, count: matched.length });
+    // Human label so proposers see WHAT it is without clicking: one round →
+    // its market title; several rounds sharing an event → the event slug.
+    let label = null;
+    if (matched.length === 1) {
+      label = matched[0].title || null;
+    } else if (matched.length > 1) {
+      const slugs = new Set(matched.map((r) => r.event_slug).filter(Boolean));
+      if (slugs.size === 1) label = [...slugs][0].replace(/-/g, " ");
+    }
+    if (label) {
+      label = label.trim();
+      if (label.length > 80) label = label.slice(0, 79) + "…";
+    }
+    sections.push({ url: link.url, count: matched.length, label: label || null });
     await sleep(150);
   }
   const totalOpen = sections.reduce((n, s) => n + s.count, 0);
 
   const body = sections
-    .map((s) => `${s.count} request${s.count === 1 ? "" : "s"} in this event:\n${s.url}`)
+    .map(
+      (s) =>
+        `${s.count} request${s.count === 1 ? "" : "s"} in this event${
+          s.label ? ` — **${s.label}**` : ""
+        }:\n${s.url}`,
+    )
     .join("\n\n");
   const content =
     `<@&${PROPOSOOORS_ROLE_ID}>\n\n` +
@@ -287,6 +305,7 @@ async function sendAlert(client, { links, note, authorName, authorId } = {}) {
     url: message.url,
     requestCount: result?.requestCount ?? 0,
     sections,
+    content,
   };
 }
 

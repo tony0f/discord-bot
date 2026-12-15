@@ -82,6 +82,15 @@ function escapeMrkdwn(text) {
   return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+// Discord alert content → Slack mrkdwn: the role ping becomes plain text and
+// Discord's **bold** becomes Slack's *bold*. URLs stay bare (Slack auto-links
+// them, which is the point — clickable explorer links from the thread).
+function slackifyAlert(content) {
+  return String(content || "")
+    .replace(/<@&\d+>/g, "@Proposooors")
+    .replace(/\*\*(.+?)\*\*/g, "*$1*");
+}
+
 // ---- Input normalization ---------------------------------------------------
 // The PM team pastes whatever they have: explorer links, Polymarket links, or
 // bare market/event slugs & IDs (what Lee and Bel agreed on). Everything is
@@ -169,16 +178,12 @@ function formView(meta) {
     close: { type: "plain_text", text: "Cancel" },
     blocks: [
       {
-        type: "section",
-        text: {
-          type: "mrkdwn",
-          text: ":warning: *Please do not indicate how a market should resolve* — just flag it for proposers.",
-        },
-      },
-      {
         type: "input",
         block_id: "links",
-        label: { type: "plain_text", text: "Markets (one per line)" },
+        label: {
+          type: "plain_text",
+          text: "Enter markets and/or entire events that are proposable. One event or market per line.",
+        },
         element: {
           type: "plain_text_input",
           action_id: "v",
@@ -227,7 +232,7 @@ function previewView(meta, { sections, totalOpen, content }) {
     .map(
       (s) =>
         `• *${s.count}* open request${s.count === 1 ? "" : "s"} — <${s.url}|${escapeMrkdwn(
-          linkLabel(s.url),
+          s.label || linkLabel(s.url),
         )}>`,
     )
     .join("\n");
@@ -278,7 +283,7 @@ function buttonMessage(channel) {
         text: {
           type: "mrkdwn",
           text:
-            "*UMA proposer alerts*\nPaste explorer.uma.xyz or Polymarket links (or event/market slugs), preview the exact message, send — the bot pings @Proposooors in the UMA Discord's #proposal-alerts.",
+            "*UMA proposer alerts*\nAlert UMA proposers to markets that can be proposed by clicking the button below.",
         },
       },
       {
@@ -374,6 +379,17 @@ async function finishSend(client, viewId, meta) {
           unfurl_media: false,
         });
         threadTs = posted.ts;
+        // The alert text itself as the first thread reply, Slack-formatted,
+        // so the team can click the explorer links right from Slack.
+        if (result.content) {
+          await slackApi("chat.postMessage", {
+            channel: meta.channel,
+            thread_ts: threadTs,
+            text: slackifyAlert(result.content),
+            unfurl_links: false,
+            unfurl_media: false,
+          }).catch(() => {});
+        }
       } catch {} // bot not in the channel — the modal already confirmed
       // Remember where this alert came from so lifecycle updates (proposed /
       // disputed / settled) can land in the confirmation message's thread.
@@ -423,6 +439,24 @@ async function postUpdate(target, text) {
   });
 }
 
+// Status emoji on the confirmation message (the thread root), so the state is
+// visible without opening the thread: ⚖️ disputed, ✅ all proposed, 🏁 all
+// settled — they accumulate and tell the story at a glance. Needs the
+// reactions:write scope; failures (already_reacted, missing scope) are logged
+// once and never block the thread update.
+async function addStatusReaction(target, name) {
+  if (!target.slack_thread_ts) return;
+  await slackApi("reactions.add", {
+    channel: target.slack_channel_id,
+    timestamp: target.slack_thread_ts,
+    name,
+  }).catch((err) => {
+    if (!/already_reacted/.test(err.message)) {
+      console.warn(`${logPrefix} reaction :${name}: failed:`, err.message);
+    }
+  });
+}
+
 async function notifyLifecycle() {
   if (!isEnabled() || !db.isEnabled()) return;
 
@@ -449,6 +483,7 @@ async function notifyLifecycle() {
       row,
       `:scales: A proposal from this alert was *disputed*: <${url}|${escapeMrkdwn(label)}> — it now goes through UMA's dispute resolution.`,
     ).catch((err) => console.error(`${logPrefix} dispute notice failed:`, err.message));
+    await addStatusReaction(row, "scales");
   }
 
   // 2. Fully proposed — every tracked round proposed (or otherwise closed).
@@ -486,6 +521,7 @@ async function notifyLifecycle() {
       row,
       `:white_check_mark: All *${row.proposed}/${row.total}* requests from this alert have been proposed${took}${partial}.`,
     ).catch((err) => console.error(`${logPrefix} proposed notice failed:`, err.message));
+    await addStatusReaction(row, "white_check_mark");
   }
 
   // 3. Fully settled — the loop is closed.
@@ -515,6 +551,7 @@ async function notifyLifecycle() {
       row,
       `:checkered_flag: All *${row.total}* requests from this alert have settled${disputedNote} — cycle closed.`,
     ).catch((err) => console.error(`${logPrefix} settled notice failed:`, err.message));
+    await addStatusReaction(row, "checkered_flag");
   }
 }
 
