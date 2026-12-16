@@ -39,6 +39,11 @@ const TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 const BURST_WINDOW_MS = 15 * 60 * 1000;
 
 const INVITE_RE = /(?:discord\.gg|discord(?:app)?\.com\/invite)\/[\w-]+/i;
+// Discord OAuth2 bot-authorization links ("add this app") — scammers post
+// them to get their malicious bot authorized (observed Dec 16 raid: bare
+// "discordapp.com/oauth2/authorize?client_id=…" without a scheme, which
+// URL_RE alone misses). No legit user ever shares one of these in chat.
+const OAUTH_RE = /discord(?:app)?\.com\/(?:api\/)?oauth2\/authorize/i;
 const X_I_RE = /(?:^|\W)(?:x|twitter)\.com\/i\//i; // /i/ hides the account
 const TELEGRAM_RE = /\bt\.me\//i;
 const URL_RE = /(?:https?:\/\/|www\.)\S+/i;
@@ -161,7 +166,7 @@ function evaluate(content) {
     .replace(/[\s>*_`|]+/g, "")
     .replace(/[。．｡]/g, ".")
     .replace(/\\/g, "/");
-  const hasUrl = URL_RE.test(text) || /https?:\/\//.test(collapsed);
+  let hasUrl = URL_RE.test(text) || /https?:\/\//.test(collapsed);
 
   if (INVITE_RE.test(text)) {
     score += 3;
@@ -169,6 +174,15 @@ function evaluate(content) {
   } else if (INVITE_RE.test(collapsed)) {
     score += 4; // obfuscation is itself a tell — no legit reason to split a link
     reasons.push("split/obfuscated Discord invite link");
+  }
+  if (OAUTH_RE.test(text)) {
+    score += 4;
+    hasUrl = true; // often pasted without a scheme, invisible to URL_RE
+    reasons.push("Discord bot-authorization (OAuth2) link");
+  } else if (OAUTH_RE.test(collapsed)) {
+    score += 4;
+    hasUrl = true;
+    reasons.push("split/obfuscated Discord bot-authorization link");
   }
   if (X_I_RE.test(text)) {
     score += 3;
