@@ -385,7 +385,7 @@ async function finishSend(client, viewId, meta) {
           await slackApi("chat.postMessage", {
             channel: meta.channel,
             thread_ts: threadTs,
-            text: slackifyAlert(result.content),
+            text: `:email: *Sent to Discord #proposal-alerts:*\n\n${slackifyAlert(result.content)}`,
             unfurl_links: false,
             unfurl_media: false,
           }).catch(() => {});
