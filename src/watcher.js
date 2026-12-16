@@ -5,6 +5,7 @@ const pr = require("./proposalRequests");
 const { buildRequestEmbed, buildDashboardEmbed } = require("./embeds");
 const { PROPOSAL_REQUESTS_CHANNEL_ID } = require("./config");
 const onchain = require("./onchain");
+const oracleFallback = require("./oracleFallback");
 const wl = require("./whitelist");
 const alertTracker = require("./alertTracker");
 const slackAlerts = require("./slackAlerts");
@@ -399,17 +400,27 @@ async function runCycle(client) {
       await editRequestMessage(client, request);
     }
 
-    // 2. Check market state for every active request via 3PO.
+    // 2. Check market state for every active request via 3PO, falling back
+    //    to the Oracle Dapp API for markets 3PO doesn't index (the new
+    //    Polymarket adapter / Managed OO V2 — tp.getMarket 404s on those).
     const active = await pr.listActiveRequests();
     for (const request of active) {
-      let market;
+      let res;
       try {
-        market = await tp.getMarket(request.question_id || request.market_slug);
+        const market = await tp.getMarket(request.question_id || request.market_slug);
+        res = tp.extractResolution(market);
       } catch (err) {
-        console.warn(`${logPrefix} 3PO error for #${request.id} (${request.market_slug}):`, err.message);
-        continue;
+        try {
+          res = await oracleFallback.getResolution(request);
+        } catch (fbErr) {
+          console.warn(`${logPrefix} Oracle fallback error for #${request.id}:`, fbErr.message);
+          res = null;
+        }
+        if (!res) {
+          console.warn(`${logPrefix} 3PO error for #${request.id} (${request.market_slug}):`, err.message);
+          continue;
+        }
       }
-      const res = tp.extractResolution(market);
 
       if (res.settled) {
         const winner = await resolveWinner(request, res);

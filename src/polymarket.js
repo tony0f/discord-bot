@@ -1,4 +1,5 @@
 const tp = require("./threepo");
+const oracleFallback = require("./oracleFallback");
 
 const GAMMA_BASE = "https://gamma-api.polymarket.com";
 
@@ -158,13 +159,26 @@ async function resolveLinkForForm(rawUrl) {
     }
   }
   if (items.length === 0) {
-    // A link Gamma DOES know but 3PO doesn't means the market exists but is
-    // invisible to our oracle indexer: either not initialized on the UMA
-    // adapter yet, or (seen Dec 2026) on a NEW Polymarket adapter that 3PO
-    // doesn't cover — e.g. requester 0x53703dd6129d723066b6362510e5ae2fe
-    // cd48218 on the Managed OO V2, whose markets ARE live on the UMA
-    // explorer while Gamma shows no questionID. Either way the bot cannot
-    // track it, so the request is rejected with an honest explanation.
+    // Markets on the new Polymarket adapter (Managed OO V2, requester
+    // 0x53703dd6…48218) are invisible to 3PO but live on the oracle itself —
+    // the Oracle Dapp API serves them in the same per-market shape.
+    for (const lookup of lookups) {
+      try {
+        items = await oracleFallback.searchMarkets(lookup);
+      } catch (err) {
+        console.warn("[PM] Oracle fallback search failed:", err.message);
+        break;
+      }
+      if (items.length > 0) {
+        matchedBy = lookup.eventSlug ? "event" : "market";
+        break;
+      }
+    }
+  }
+  if (items.length === 0) {
+    // A link Gamma DOES know but neither 3PO nor the oracle API knows means
+    // the market exists but has no oracle request initialized yet — the bot
+    // cannot track it, so the request is rejected with an honest explanation.
     try {
       const knownOnGamma =
         (parsed.eventSlug && (await fetchEventBySlug(parsed.eventSlug))) ||
@@ -172,7 +186,7 @@ async function resolveLinkForForm(rawUrl) {
       if (knownOnGamma) {
         return {
           error:
-            "⏳ This market exists on Polymarket but **isn't visible on UMA's market index (3PO) yet** — usually because it's very new or on an integration the index doesn't cover yet. The bot can't track it until it's indexed, so it can't be requested for now. Please try again later.",
+            "⏳ This market exists on Polymarket but **has no UMA oracle request yet** — it's probably very new. The bot can't track it until the resolution request is initialized on-chain, so it can't be requested for now. Please try again later.",
         };
       }
     } catch {

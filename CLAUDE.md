@@ -38,6 +38,7 @@ src/disputeMonitor.js    — ER Threads monitor (real-time + startup scan + cach
 src/scamGuard.js         — scam-message guard (score-based detection, delete + 1h timeout)
 src/ticketKeeper.js      — daily sweep that un-archives still-open Tickety ticket threads
 src/oracleApi.js         — client for the Oracle Dapp API (explorer.uma.xyz backend)
+src/oracleFallback.js    — 3PO-shaped items from the Oracle API (markets 3PO doesn't index)
 src/alertTracker.js      — proposer-alerts tracker (#proposal-alerts → oracle lifecycle)
 ```
 
@@ -57,6 +58,8 @@ Key anti-abuse mechanic: the **credit window** (default 24h, `/pr-admin set_cred
 ### Market data sources
 
 Market STATE comes from **3PO** (`https://api.3po.dev`, `src/threepo.js`, optional `THREEPO_API_TOKEN` Bearer): `/search` by exact `market_slugs`/`event_slugs` (filters are ANDed — query them separately, event first when a slug is shared) and `/market/{question_id}` whose `resolution.request_lifecycle` exposes the **proposed outcome per cycle** (p1=No, p2=Yes, p3=50-50). Statuses: `live`/`disputed`/`extended_review` are requestable, `proposed` blocks, `settled` resolves. Covers Polymarket AND Predict.fun (`creation_source`, stored per request, shown as "Integration" in the dashboard). Gamma remains only for outcome NAMES on Polymarket markets (team names, brackets' `groupItemTitle`) and as the settled-winner fallback for non-binary markets; p-value labels are never trusted for named-outcome markets (kept as raw `p1`/`p2` instead).
+
+**Oracle API fallback (`src/oracleFallback.js`)**: markets on the **new Polymarket adapter (Managed OO V2**, requester `0x53703dd6…48218`, rows with `polymarket_v2_request_id`) are invisible to 3PO but live on the Oracle Dapp API. The fallback builds 3PO-shaped items from `/requests?q=<slug|question_id>&status=all&include_polymarket_v2=true` (`q=` matches slugs AND question ids exactly, but results need client-side exact-field filtering; `market_slug=` as a param is ignored). Rows are per ROUND → per-market state is the latest `request_timestamp`. Status map: `request_open`→live, else 1:1. Wired in three places: `resolveLinkForForm` (when 3PO finds nothing), `createRequest`'s fresh re-fetch (with `item.oracle_fallback` guarding the 3PO `getMarket` game-start check; `condition_id` comes from the v2 request id, which **equals Gamma's `conditionId`** for these markets — re-confirmed against Gamma before insert), and the watcher (3PO `getMarket` throw → `oracleFallback.getResolution`). Outcome labels come from `v2_rules.outcomes` (NESTED under `v2_rules`, not top-level; named outcomes included) matched by price string, through `threepo.outcomeLabel` so `cancel`/0.5 normalizes to the canonical `50-50`. These markets show `umaResolutionStatus: null` and `questionID: null` on Gamma, so the Gamma winner fallback stays indeterminate for them — settlement always comes from the oracle rows.
 
 ### Gamma API notes (verified against the live API)
 

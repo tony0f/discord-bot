@@ -1,6 +1,7 @@
 const db = require("./db");
 const pm = require("./polymarket");
 const tp = require("./threepo");
+const oracleFallback = require("./oracleFallback");
 const { QUALIFY_MIN_SETTLED, QUALIFY_MIN_ACCURACY } = require("./config");
 
 const ACTIVE_STATUSES = ["pending", "proposed"];
@@ -79,13 +80,26 @@ async function createRequest({ user, displayName, marketSlug, outcomeInput, evid
     };
   }
 
-  // 2. Fetch fresh state from 3PO
-  let item;
+  // 2. Fetch fresh state from 3PO, falling back to the Oracle Dapp API for
+  //    markets 3PO doesn't index (the new Polymarket adapter / Managed OO V2)
+  let item = null;
+  let apiErrors = 0;
   try {
     const items = await tp.searchMarkets({ marketSlug });
     item = items[0] || null;
   } catch (err) {
+    apiErrors++;
     console.error("[PR] 3PO API error:", err.message);
+  }
+  if (!item) {
+    try {
+      item = await oracleFallback.findMarket(marketSlug);
+    } catch (err) {
+      apiErrors++;
+      console.error("[PR] Oracle fallback error:", err.message);
+    }
+  }
+  if (!item && apiErrors > 0) {
     return {
       ok: false,
       error: "Could not reach the market API right now. Please try again in a few minutes.",
@@ -109,10 +123,13 @@ async function createRequest({ user, displayName, marketSlug, outcomeInput, evid
     };
   }
 
-  // 3b. Unambiguous too-early (P4) gate: the game hasn't even started
+  // 3b. Unambiguous too-early (P4) gate: the game hasn't even started.
+  //     Oracle-fallback items carry game_start_time directly (3PO would 404).
   try {
-    const fullMarket = await tp.getMarket(item.question_id);
-    const gameStart = fullMarket?.game_start_time ? new Date(fullMarket.game_start_time) : null;
+    const gameStartRaw = item.oracle_fallback
+      ? item.game_start_time
+      : (await tp.getMarket(item.question_id))?.game_start_time;
+    const gameStart = gameStartRaw ? new Date(gameStartRaw) : null;
     if (gameStart && gameStart.getTime() > Date.now()) {
       return {
         ok: false,
@@ -135,6 +152,19 @@ async function createRequest({ user, displayName, marketSlug, outcomeInput, evid
         `Could not match your outcome \`${outcomeInput}\` to this market.\n` +
         `Valid outcomes: ${outcomes.map((o) => `\`${o}\``).join(", ")} (or \`50-50\`).`,
     };
+  }
+
+  // 4b. Oracle-fallback items derive condition_id from the v2 request id —
+  //     prefer Gamma's conditionId (they match in practice, but Gamma's is
+  //     what 3PO will report if it ever indexes the market, keeping the
+  //     dedupe consistent across sources).
+  if (item.oracle_fallback && (item.creation_source || "polymarket") === "polymarket") {
+    try {
+      const gamma = await pm.fetchMarketBySlug(item.market_slug);
+      if (gamma?.conditionId) item.condition_id = gamma.conditionId;
+    } catch (err) {
+      console.warn("[PR] Gamma conditionId lookup failed:", err.message);
+    }
   }
 
   // 5. Dedupe (friendly pre-check; the partial unique index is the real guard)
