@@ -56,7 +56,8 @@ const X_FAKE_SUPPORT_RE =
   /(?:^|\W)(?:x|twitter)\.com\/\w*(?:support|ticket|admin|helpdesk)\w*\//i;
 const TELEGRAM_RE = /\bt\.me\//i;
 // Link shorteners hide the destination; raiders rotate through them.
-const SHORTENER_RE = /(?:^|\W)(?:t\.co|bit\.ly|tinyurl\.com|is\.gd|cutt\.ly|rb\.gy|shorturl\.at|goo\.gl)\/\S/i;
+const SHORTENER_RE =
+  /(?:^|\W)(?:t\.co|bit\.ly|bit\.do|tinyurl\.com|tiny\.cc|is\.gd|v\.gd|cutt\.ly|rb\.gy|shorturl\.at|goo\.gl|rebrand\.ly|t\.ly|ow\.ly|buff\.ly|s\.id|shorte\.st|snip\.ly|lnkd\.in)\/\S/i;
 // "This message will auto-delete in few seconds" — pure scam signature, no
 // legit message ever announces its own deletion.
 const AUTODELETE_RE = /auto[\s_.−–—-]*delete|delete[sd]?\s+(?:itself|automatically)/i;
@@ -89,6 +90,8 @@ const BAIT_PHRASES = [
   "admin will assist",
   "appropriate thread",
   "move this discussion",
+  "walk you through",
+  "the crew",
 ];
 
 // Unicode disguises: raiders write key phrases in small-caps letters

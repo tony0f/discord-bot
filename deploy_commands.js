@@ -253,24 +253,40 @@ const scamAdminCommand = new SlashCommandBuilder()
   .addSubcommand((sub) =>
     sub
       .setName("add_channel")
-      .setDescription("Start monitoring a channel.")
+      .setDescription("Start monitoring a channel, forum, or thread.")
       .addChannelOption((opt) =>
         opt
           .setName("channel")
-          .setDescription("Channel to monitor (threads under it are covered too).")
-          .addChannelTypes(ChannelType.GuildText)
+          .setDescription("Channel/forum to monitor (its threads and posts are covered too), or one thread.")
+          .addChannelTypes(
+            ChannelType.GuildText,
+            ChannelType.GuildAnnouncement,
+            ChannelType.GuildForum,
+            ChannelType.GuildMedia,
+            ChannelType.PublicThread,
+            ChannelType.PrivateThread,
+            ChannelType.AnnouncementThread,
+          )
           .setRequired(true),
       ),
   )
   .addSubcommand((sub) =>
     sub
       .setName("remove_channel")
-      .setDescription("Stop monitoring a channel.")
+      .setDescription("Stop monitoring a channel, forum, or thread.")
       .addChannelOption((opt) =>
         opt
           .setName("channel")
           .setDescription("Channel to stop monitoring.")
-          .addChannelTypes(ChannelType.GuildText)
+          .addChannelTypes(
+            ChannelType.GuildText,
+            ChannelType.GuildAnnouncement,
+            ChannelType.GuildForum,
+            ChannelType.GuildMedia,
+            ChannelType.PublicThread,
+            ChannelType.PrivateThread,
+            ChannelType.AnnouncementThread,
+          )
           .setRequired(true),
       ),
   )
