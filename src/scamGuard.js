@@ -629,20 +629,45 @@ async function handleAdmin(interaction) {
     });
   }
 
-  if (sub === "add_channel" || sub === "remove_channel") {
-    const channel = interaction.options.getChannel("channel");
+  if (["add_channel", "remove_channel", "add_id", "remove_id"].includes(sub)) {
+    const adding = sub.startsWith("add");
+    let channelId;
+    if (sub.endsWith("_id")) {
+      // Accept a discord.com/channels/<guild>/<channel>[/<message>] link or a
+      // bare ID — for forums/threads the native channel picker won't list.
+      const raw = interaction.options.getString("channel") || "";
+      const m = raw.match(/channels\/\d+\/(\d+)/) || raw.match(/^\s*(\d{17,21})\s*$/);
+      if (!m) {
+        return interaction.reply({
+          content: "⚠️ I couldn't find a channel ID in that. Paste a `discord.com/channels/…` link or the raw channel ID.",
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+      channelId = m[1];
+      if (adding) {
+        const ch = await interaction.client.channels.fetch(channelId).catch(() => null);
+        if (!ch) {
+          return interaction.reply({
+            content: `⚠️ I can't see any channel with ID \`${channelId}\` — check the link, or make sure the bot has access to it.`,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+      }
+    } else {
+      channelId = interaction.options.getChannel("channel").id;
+    }
     const cfg = await getConfig();
     let channels = cfg.channels;
-    if (sub === "add_channel") {
-      if (!channels.includes(channel.id)) channels = [...channels, channel.id];
+    if (adding) {
+      if (!channels.includes(channelId)) channels = [...channels, channelId];
     } else {
-      channels = channels.filter((id) => id !== channel.id);
+      channels = channels.filter((id) => id !== channelId);
     }
     await db.setSetting("scam_channels", channels.join(","));
     bustConfigCache();
     return interaction.reply({
       content:
-        `✅ ${sub === "add_channel" ? "Now monitoring" : "Stopped monitoring"} <#${channel.id}>.\n` +
+        `✅ ${adding ? "Now monitoring" : "Stopped monitoring"} <#${channelId}>.\n` +
         `Monitored: ${channels.length ? channels.map((id) => `<#${id}>`).join(", ") : "*none*"}`,
       flags: MessageFlags.Ephemeral,
     });

@@ -292,6 +292,28 @@ const scamAdminCommand = new SlashCommandBuilder()
   )
   .addSubcommand((sub) =>
     sub
+      .setName("add_id")
+      .setDescription("Start monitoring a channel/forum/thread by link or ID (when the picker won't list it).")
+      .addStringOption((opt) =>
+        opt
+          .setName("channel")
+          .setDescription("Channel link (discord.com/channels/…) or raw channel ID.")
+          .setRequired(true),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("remove_id")
+      .setDescription("Stop monitoring a channel/forum/thread by link or ID.")
+      .addStringOption((opt) =>
+        opt
+          .setName("channel")
+          .setDescription("Channel link (discord.com/channels/…) or raw channel ID.")
+          .setRequired(true),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
       .setName("test")
       .setDescription("Test a message against the scam rules (nothing is deleted).")
       .addStringOption((opt) =>
