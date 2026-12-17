@@ -5,9 +5,13 @@
 //
 // Detection is a SCORE over several signals — no single signal deletes:
 //   hard signals: discord invite (+3), x.com|twitter.com/i/… link (+3),
-//     t.me link (+2), support-bait phrases (+2 each, cap 4), raid-style
+//     x.com status from a support-impersonating handle (+3), t.me link (+2),
+//     link shortener like t.co/bit.ly (+1), "will auto-delete" claim (+3),
+//     support-bait phrases (+2 each, cap 4), raid-style
 //     decoration like "– ◆ –" (+2), arrow emoji pointing at a link (+1),
 //     message that starts by pinging a user and carries a link (+1)
+//   unicode disguises (small-caps, cyrillic lookalikes, fullwidth) are folded
+//     to ascii before any phrase/link check
 //   user context (only when hard signals already scored >= 2): account
 //     < 30 days (+1), joined the server < 14 days ago (+1), little to no
 //     message history in the server (+2 / +1) — scammers post 1-2 scam
@@ -45,7 +49,16 @@ const INVITE_RE = /(?:discord\.gg|discord(?:app)?\.com\/invite)\/[\w-]+/i;
 // URL_RE alone misses). No legit user ever shares one of these in chat.
 const OAUTH_RE = /discord(?:app)?\.com\/(?:api\/)?oauth2\/authorize/i;
 const X_I_RE = /(?:^|\W)(?:x|twitter)\.com\/i\//i; // /i/ hides the account
+// X/Twitter status posted from a handle named like a help desk
+// ("x.com/supporttickett/status/…") — the Dec 16 raid variant of the /i/ trick.
+const X_FAKE_SUPPORT_RE =
+  /(?:^|\W)(?:x|twitter)\.com\/\w*(?:support|ticket|admin|helpdesk)\w*\//i;
 const TELEGRAM_RE = /\bt\.me\//i;
+// Link shorteners hide the destination; raiders rotate through them.
+const SHORTENER_RE = /(?:^|\W)(?:t\.co|bit\.ly|tinyurl\.com|is\.gd|cutt\.ly|rb\.gy|shorturl\.at|goo\.gl)\/\S/i;
+// "This message will auto-delete in few seconds" — pure scam signature, no
+// legit message ever announces its own deletion.
+const AUTODELETE_RE = /auto[\s_.−–—-]*delete|delete[sd]?\s+(?:itself|automatically)/i;
 const URL_RE = /(?:https?:\/\/|www\.)\S+/i;
 const DECOR_RE = /[-–—=_]\s*[◆✦♦✧★✪]\s*[-–—=_]/;
 const ARROW_RE = /[👇👆👉⬇↙⤵]/u;
@@ -55,6 +68,7 @@ const BAIT_PHRASES = [
   "using the option below",
   "option below",
   "open a ticket",
+  "support ticket",
   "create a ticket",
   "submit a ticket",
   "raise a ticket",
@@ -71,6 +85,28 @@ const BAIT_PHRASES = [
   "appropriate thread",
   "move this discussion",
 ];
+
+// Unicode disguises: raiders write key phrases in small-caps letters
+// ("ᴛʜɪs ᴍᴇssᴀɢᴇ ᴡɪʟʟ ᴀᴜᴛᴏ-ᴅᴇʟᴇᴛᴇ") or cyrillic lookalikes so plain-ascii
+// matchers read right past them. Fold to ascii before any phrase/link check.
+const FOLD_MAP = {
+  // latin small capitals / phonetic letters
+  "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f", "ɢ": "g",
+  "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n",
+  "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴜ": "u", "ᴠ": "v",
+  "ᴡ": "w", "ʏ": "y", "ᴢ": "z", "ɡ": "g",
+  // cyrillic lookalikes
+  "а": "a", "е": "e", "о": "o", "с": "c", "р": "p", "х": "x", "у": "y",
+  "ѕ": "s", "і": "i", "ј": "j", "ԁ": "d", "в": "b", "м": "m", "т": "t",
+  "н": "h", "к": "k",
+};
+const FOLD_RE = new RegExp(`[${Object.keys(FOLD_MAP).join("")}]`, "g");
+
+function foldText(s) {
+  // NFKC flattens fullwidth/mathematical-alphabet letters; the map handles
+  // characters without a compatibility decomposition (small caps, cyrillic).
+  return s.normalize("NFKC").toLowerCase().replace(FOLD_RE, (ch) => FOLD_MAP[ch]);
+}
 
 // ---- Runtime config (settings table, cached) -------------------------------
 
@@ -155,7 +191,7 @@ async function getActivityCount(userId) {
 
 function evaluate(content) {
   const text = String(content || "");
-  const lower = text.toLowerCase();
+  const lower = foldText(text.toLowerCase());
   const reasons = [];
   let score = 0;
 
@@ -197,6 +233,20 @@ function evaluate(content) {
   } else if (TELEGRAM_RE.test(collapsed)) {
     score += 3;
     reasons.push("split/obfuscated Telegram link");
+  }
+  if (X_FAKE_SUPPORT_RE.test(lower) || X_FAKE_SUPPORT_RE.test(collapsed)) {
+    score += 3;
+    hasUrl = true;
+    reasons.push("X/Twitter link from a support-impersonating account");
+  }
+  if (SHORTENER_RE.test(lower) || SHORTENER_RE.test(collapsed)) {
+    score += 1;
+    hasUrl = true;
+    reasons.push("link-shortener URL (hides the destination)");
+  }
+  if (AUTODELETE_RE.test(lower) || AUTODELETE_RE.test(collapsed)) {
+    score += 3;
+    reasons.push('"this message will auto-delete" (scam signature)');
   }
   const baits = BAIT_PHRASES.filter((p) => lower.includes(p));
   if (baits.length > 0) {
