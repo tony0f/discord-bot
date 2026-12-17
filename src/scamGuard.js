@@ -11,7 +11,8 @@
 //     decoration like "– ◆ –" (+2), arrow emoji pointing at a link (+1),
 //     message that starts by pinging a user and carries a link (+1)
 //   unicode disguises (small-caps, cyrillic lookalikes, fullwidth) are folded
-//     to ascii before any phrase/link check
+//     to ascii before any phrase/link check; phrase checks additionally fold
+//     leet speak ("Supp0rt T£am" → "support team")
 //   user context (only when hard signals already scored >= 2): account
 //     < 30 days (+1), joined the server < 14 days ago (+1), little to no
 //     message history in the server (+2 / +1) — scammers post 1-2 scam
@@ -74,6 +75,10 @@ const BAIT_PHRASES = [
   "raise a ticket",
   "contact support",
   "support team",
+  "official support",
+  "escalate this issue",
+  "live agent",
+  "further assistance",
   "talk to uma",
   "dm me",
   "message me",
@@ -106,6 +111,20 @@ function foldText(s) {
   // NFKC flattens fullwidth/mathematical-alphabet letters; the map handles
   // characters without a compatibility decomposition (small caps, cyrillic).
   return s.normalize("NFKC").toLowerCase().replace(FOLD_RE, (ch) => FOLD_MAP[ch]);
+}
+
+// Leet-speak fold, for PHRASE checks only ("Supp0rt T£am", "C0nnect" — the
+// Dec 17 variant). Never applied to link checks: a leet domain isn't clickable,
+// and digits must stay digits there. 1:1 replacements, so it can only ADD
+// matches, never lose one.
+const LEET_MAP = {
+  "0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
+  "@": "a", "$": "s", "£": "e", "€": "e", "¢": "c",
+};
+const LEET_RE = /[03457@$£€¢]/g;
+
+function leetFold(s) {
+  return s.replace(LEET_RE, (ch) => LEET_MAP[ch]);
 }
 
 // ---- Runtime config (settings table, cached) -------------------------------
@@ -203,6 +222,8 @@ function evaluate(content) {
     .replace(/[。．｡]/g, ".")
     .replace(/\\/g, "/");
   let hasUrl = URL_RE.test(text) || /https?:\/\//.test(collapsed);
+  // Phrase checks run on the leet-folded form ("Supp0rt T£am" → "support team").
+  const phraseForm = leetFold(lower);
 
   if (INVITE_RE.test(text)) {
     score += 3;
@@ -244,11 +265,11 @@ function evaluate(content) {
     hasUrl = true;
     reasons.push("link-shortener URL (hides the destination)");
   }
-  if (AUTODELETE_RE.test(lower) || AUTODELETE_RE.test(collapsed)) {
+  if (AUTODELETE_RE.test(phraseForm) || AUTODELETE_RE.test(collapsed)) {
     score += 3;
     reasons.push('"this message will auto-delete" (scam signature)');
   }
-  const baits = BAIT_PHRASES.filter((p) => lower.includes(p));
+  const baits = BAIT_PHRASES.filter((p) => phraseForm.includes(p));
   if (baits.length > 0) {
     score += Math.min(baits.length * 2, 4);
     reasons.push(`support-bait phrasing ("${baits.slice(0, 2).join('", "')}")`);
