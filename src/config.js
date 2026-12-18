@@ -54,6 +54,12 @@ module.exports = {
   // Scam guard: channel where detections are reported (#scam-log)
   SCAM_LOG_CHANNEL_ID: process.env.SCAM_LOG_CHANNEL_ID || "1582385504869949591",
 
+  // MEE6's #audit-log, where EVERY deleted message server-wide is logged
+  // (self-deletes, mod deletes, other bots). The scam guard re-scores those
+  // deletions to catch scams it never saw (unmonitored channel, bot offline,
+  // someone deleted first) — forensic net behind the real-time guard.
+  AUDIT_LOG_CHANNEL_ID: process.env.AUDIT_LOG_CHANNEL_ID || "899628347162759219",
+
   // Proposer-alerts tracker: #proposal-alerts messages with explorer.uma.xyz
   // links are recorded and followed through proposal/settlement via the
   // oracle API (explorer.uma.xyz's backend)

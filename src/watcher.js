@@ -9,6 +9,7 @@ const oracleFallback = require("./oracleFallback");
 const wl = require("./whitelist");
 const alertTracker = require("./alertTracker");
 const slackAlerts = require("./slackAlerts");
+const scamGuard = require("./scamGuard");
 
 let isCycleRunning = false;
 const logPrefix = "[PR Watcher]";
@@ -512,6 +513,12 @@ async function runCycle(client) {
     //     disputed / settled, threaded under the confirmation message).
     await slackAlerts.notifyLifecycle(client).catch((err) => {
       console.error(`${logPrefix} Slack lifecycle notifications failed:`, err);
+    });
+
+    // 3d. Audit-log forensics: re-score MEE6's deletion log for scams the
+    //     live guard never saw (unmonitored channel, offline, deleted first).
+    await scamGuard.processAuditLog(client).catch((err) => {
+      console.error(`${logPrefix} audit-log scan failed:`, err);
     });
 
     // 4. Refresh the live board.

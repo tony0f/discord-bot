@@ -33,6 +33,7 @@ const { EmbedBuilder, PermissionsBitField, MessageFlags } = require("discord.js"
 const db = require("./db");
 const {
   SCAM_LOG_CHANNEL_ID,
+  AUDIT_LOG_CHANNEL_ID,
   RISK_LABS_ROLE_ID,
   ADMIN_USER_IDS,
   DEFAULT_SETTINGS,
@@ -230,9 +231,11 @@ function evaluate(content) {
 
   if (INVITE_RE.test(text)) {
     score += 3;
+    hasUrl = true; // invites are pasted scheme-less ("discord.gg/x"), invisible to URL_RE
     reasons.push("Discord invite link");
   } else if (INVITE_RE.test(collapsed)) {
     score += 4; // obfuscation is itself a tell — no legit reason to split a link
+    hasUrl = true;
     reasons.push("split/obfuscated Discord invite link");
   }
   if (OAUTH_RE.test(text)) {
@@ -246,16 +249,20 @@ function evaluate(content) {
   }
   if (X_I_RE.test(text)) {
     score += 3;
+    hasUrl = true;
     reasons.push("anonymous x.com/i/… link (hides the account)");
   } else if (X_I_RE.test(collapsed)) {
     score += 4;
+    hasUrl = true;
     reasons.push("split/obfuscated x.com/i/… link");
   }
   if (TELEGRAM_RE.test(text)) {
     score += 2;
+    hasUrl = true;
     reasons.push("Telegram link");
   } else if (TELEGRAM_RE.test(collapsed)) {
     score += 3;
+    hasUrl = true;
     reasons.push("split/obfuscated Telegram link");
   }
   if (X_FAKE_SUPPORT_RE.test(lower) || X_FAKE_SUPPORT_RE.test(collapsed)) {
@@ -560,6 +567,220 @@ async function handleMessage(client, message) {
   }
 }
 
+// ---- Audit-log forensics -----------------------------------------------------
+// MEE6's #audit-log records EVERY deleted message server-wide (self-deletes,
+// mod deletes, other bots). Each watcher cycle re-scores those deletions with
+// the same rules as the live guard, to catch scams it never saw — channel not
+// monitored, bot offline during a deploy, or someone deleted the message first.
+//   total >= threshold  -> "missed scam" report in #scam-log + 1h timeout
+//                          (enforce mode) + scam_log row + author marked as a
+//                          repeat offender (their next live message gets +3)
+//   2..4 with a link    -> gray "near miss" review note in #scam-log, no
+//                          action — the feed for adding new patterns
+//   anything else       -> silence (real users delete messages all the time)
+// Progress pointer: settings key audit_scan_last_id (initialized to "now" on
+// first run — no history storm). scam_log rows double as per-message dedupe,
+// so detections the live guard already handled are never re-reported.
+
+const AUDIT_HEADER_RE = /^\*\*🗑 Message sent by <@!?(\d+)> deleted in <#(\d+)>\*\*\n?/;
+
+async function wasAlreadyLogged(messageId) {
+  if (!db.isEnabled() || !messageId) return false;
+  try {
+    const res = await db.query(`SELECT 1 FROM scam_log WHERE message_id = $1`, [messageId]);
+    return res.rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Timeout without a Message object (the message is already deleted).
+async function applyTimeout(guild, userId, reasonText) {
+  let member = null;
+  try {
+    member = await guild.members.fetch(userId);
+  } catch {
+    return "timeout impossible — the user already left or was banned";
+  }
+  try {
+    if (!member.moderatable) return "timeout SKIPPED (permissions/role hierarchy)";
+    await member.timeout(TIMEOUT_MS, `Scam auto-detection (audit-log): ${truncate(reasonText, 380)}`);
+    return "1h timeout";
+  } catch (err) {
+    return `timeout FAILED (${err.message})`;
+  }
+}
+
+async function isChannelMonitored(client, cfg, channelId) {
+  if (cfg.channels.includes(channelId)) return true;
+  const ch = await client.channels.fetch(channelId).catch(() => null);
+  return Boolean(ch?.parentId && cfg.channels.includes(ch.parentId));
+}
+
+async function postAuditEmbed(client, kind, data) {
+  try {
+    const channel = await client.channels.fetch(SCAM_LOG_CHANNEL_ID);
+    const near = kind === "near";
+    const embed = new EmbedBuilder()
+      .setColor(near ? 0x95a5a6 : 0xed4245)
+      .setTitle(near ? "🔎 Near miss (audit-log review)" : "🕵️ Missed scam — caught via audit-log")
+      .setDescription("```\n" + truncate(String(data.content).replace(/`/g, "'"), 1000) + "\n```")
+      .addFields(
+        {
+          name: "User",
+          value: `<@${data.userId}> (\`${data.username}\` · ${data.userId})`,
+          inline: false,
+        },
+        { name: "Channel", value: `<#${data.channelId}>`, inline: true },
+        { name: "Score", value: `${data.score} (threshold ${SCORE_THRESHOLD})`, inline: true },
+        {
+          name: "Why",
+          value: truncate(data.reasons.map((r) => `• ${r}`).join("\n") || "*none*", 1024),
+          inline: false,
+        },
+        { name: near ? "Review" : "Why the guard missed it", value: data.cause, inline: false },
+        { name: "Action", value: data.action, inline: false },
+      )
+      .setFooter({ text: `Original message ID: ${data.origMessageId || "unknown"}` })
+      .setTimestamp(new Date());
+    await channel.send({ embeds: [embed] });
+  } catch (err) {
+    console.error(`${logPrefix} couldn't post the audit report:`, err.message);
+  }
+}
+
+// One MEE6 deletion embed -> parse, exempt, score (same pipeline as the live
+// guard, including user-context bonuses), then report/act.
+async function processAuditEntry(client, guild, cfg, embed) {
+  const desc = embed?.description || "";
+  const header = desc.match(AUDIT_HEADER_RE);
+  if (!header) return; // role change, ban, uncached deletion, etc.
+  const [, userId, channelId] = header;
+  if (channelId === SCAM_LOG_CHANNEL_ID || channelId === AUDIT_LOG_CHANNEL_ID) return;
+  const content = desc.slice(header[0].length).trim();
+  if (!content) return;
+  const origMessageId = embed.footer?.text?.match(/Message ID:\s*(\d+)/)?.[1] || null;
+  if (await wasAlreadyLogged(origMessageId)) return; // live guard already handled it
+
+  const user = await client.users.fetch(userId).catch(() => null);
+  if (!user || user.bot) return;
+  if (ADMIN_USER_IDS.includes(userId)) return;
+  const member = await guild.members.fetch(userId).catch(() => null);
+  if (member?.permissions?.has(PermissionsBitField.Flags.ManageMessages)) return;
+  if (member?.roles?.cache?.has(RISK_LABS_ROLE_ID)) return;
+
+  const { score, reasons, hasUrl } = evaluate(content);
+  let total = score;
+  if (score >= 2 && hasUrl) {
+    if (Date.now() - user.createdTimestamp < 30 * 24 * 60 * 60 * 1000) {
+      total += 1;
+      reasons.push("account younger than 30 days");
+    }
+    if (member?.joinedTimestamp && Date.now() - member.joinedTimestamp < 14 * 24 * 60 * 60 * 1000) {
+      total += 1;
+      reasons.push("joined the server less than 14 days ago");
+    }
+    if (!member) {
+      total += 1;
+      reasons.push("already left the server or was banned");
+    }
+    const recentJoiner =
+      member?.joinedTimestamp && Date.now() - member.joinedTimestamp < 90 * 24 * 60 * 60 * 1000;
+    const count = recentJoiner ? await getActivityCount(userId) : null;
+    if (count !== null && count <= 3) {
+      total += 2;
+      reasons.push(`almost no message history here (${count} known message${count === 1 ? "" : "s"})`);
+    } else if (count !== null && count <= 10) {
+      total += 1;
+      reasons.push(`little message history here (${count} known messages)`);
+    }
+  }
+
+  if (total >= SCORE_THRESHOLD) {
+    recentOffenders.set(userId, Date.now());
+    const monitored = await isChannelMonitored(client, cfg, channelId);
+    const cause = monitored
+      ? "The channel IS monitored — the bot was probably offline (deploy/restart), or someone else deleted the message first."
+      : "That channel is NOT in the monitored list — use `/scam-admin add_channel` (or `add_id`) to cover it.";
+    const reasonText = reasons.join("; ");
+    const action =
+      cfg.mode === "enforce"
+        ? `${await applyTimeout(guild, userId, reasonText)} · marked as repeat offender (+3 on their next message)`
+        : "None (monitor mode) · marked as repeat offender";
+    await postAuditEmbed(client, "miss", {
+      userId,
+      username: user.username,
+      channelId,
+      origMessageId,
+      content,
+      score: total,
+      reasons,
+      cause,
+      action,
+    });
+    await logToDb([
+      userId,
+      user.tag || user.username,
+      channelId,
+      origMessageId,
+      truncate(content, 2000),
+      truncate(reasonText, 1000),
+      total,
+      `audit-log: ${action}`,
+    ]);
+    console.log(`${logPrefix} audit-log miss by ${user.username} in ${channelId} (score ${total})`);
+  } else if (total >= 2 && hasUrl) {
+    await postAuditEmbed(client, "near", {
+      userId,
+      username: user.username,
+      channelId,
+      origMessageId,
+      content,
+      score: total,
+      reasons,
+      cause:
+        "Below the deletion threshold. If this is a scam, its pattern should be added to the rules; if it's a real user, nothing to do.",
+      action: "None",
+    });
+  }
+}
+
+// Watcher-cycle entry point: process everything MEE6 logged since the pointer.
+async function processAuditLog(client) {
+  if (!db.isEnabled()) return;
+  const cfg = await getConfig();
+  if (cfg.mode === "off") return;
+  const channel = await client.channels.fetch(AUDIT_LOG_CHANNEL_ID).catch(() => null);
+  if (!channel) return; // no access to #audit-log — feature simply off
+
+  const settings = await db.getSettings().catch(() => ({}));
+  let lastId = settings.audit_scan_last_id;
+  if (!lastId) {
+    // First run: start from "now" — don't storm months of old history.
+    const latest = await channel.messages.fetch({ limit: 1 }).catch(() => null);
+    await db.setSetting("audit_scan_last_id", latest?.first()?.id || channel.id);
+    return;
+  }
+
+  // `after` pagination walks forward in time, oldest first.
+  const batch = await channel.messages.fetch({ after: lastId, limit: 50 }).catch(() => null);
+  if (!batch || batch.size === 0) return;
+  const ordered = [...batch.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  for (const msg of ordered) {
+    if (msg.author?.bot && msg.guild) {
+      for (const embed of msg.embeds || []) {
+        try {
+          await processAuditEntry(client, msg.guild, cfg, embed);
+        } catch (err) {
+          console.error(`${logPrefix} audit entry failed:`, err.message);
+        }
+      }
+    }
+    lastId = msg.id;
+  }
+  await db.setSetting("audit_scan_last_id", lastId);
+}
+
 // ---- /scam-admin -----------------------------------------------------------
 
 function hasAccess(member) {
@@ -674,4 +895,4 @@ async function handleAdmin(interaction) {
   }
 }
 
-module.exports = { handleMessage, handleAdmin, evaluate, flushActivity };
+module.exports = { handleMessage, handleAdmin, evaluate, flushActivity, processAuditLog };
