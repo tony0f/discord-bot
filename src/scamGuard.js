@@ -59,6 +59,36 @@ const TELEGRAM_RE = /\bt\.me\//i;
 // Link shorteners hide the destination; raiders rotate through them.
 const SHORTENER_RE =
   /(?:^|\W)(?:t\.co|bit\.ly|bit\.do|tinyurl\.com|tiny\.cc|is\.gd|v\.gd|cutt\.ly|rb\.gy|shorturl\.at|shorturl\.ac|goo\.gl|rebrand\.ly|t\.ly|ow\.ly|buff\.ly|s\.id|shorte\.st|snip\.ly|lnkd\.in|easyurl\.cc|gg\.gg|u\.to|clck\.ru|surl\.li|kutt\.it|dub\.sh|spoo\.me|2no\.co|soo\.gd|zws\.im|tny\.im)\/\S/i;
+// Free-hosting platforms where phishing redirect pages live
+// ("discord-server-redirect.netlify.app" — Dec 21). Only +1: devs legitimately
+// share demos on these, the score system needs more than the host alone.
+const FREEHOST_RE =
+  /(?:^|\W)[\w-]+\.(?:netlify\.app|vercel\.app|pages\.dev|web\.app|firebaseapp\.com|glitch\.me|repl\.co|surge\.sh|wixsite\.com|weebly\.com|godaddysites\.com|tiiny\.site)\b/i;
+// Hosts that contain "discord" but aren't Discord or its ecosystem — classic
+// impersonation ("discord-server-redirect.netlify.app", "discordgift.site").
+const DISCORD_OK_HOSTS = [
+  "discord.com",
+  "discord.gg",
+  "discordapp.com",
+  "discordapp.net",
+  "discord.dev",
+  "discord.new",
+  "discordstatus.com",
+  "discord.js.org",
+  "discordjs.guide",
+  // bare library names and their docs, constantly mentioned in dev channels
+  "discord.js",
+  "discord.py",
+  "readthedocs.io",
+];
+function hasFakeDiscordHost(s) {
+  const hosts = s.match(/(?:[\w-]+\.)+[a-z]{2,}/gi) || [];
+  return hosts.some((raw) => {
+    const host = raw.toLowerCase();
+    if (!host.includes("discord")) return false;
+    return !DISCORD_OK_HOSTS.some((ok) => host === ok || host.endsWith("." + ok));
+  });
+}
 // "This message will auto-delete in few seconds" — pure scam signature, no
 // legit message ever announces its own deletion.
 const AUTODELETE_RE = /auto[\s_.−–—-]*delete|delete[sd]?\s+(?:itself|automatically)/i;
@@ -96,6 +126,8 @@ const BAIT_PHRASES = [
   "go to support",
   "click on the link",
   "click the link",
+  "post your question",
+  "support system",
 ];
 
 // Unicode disguises: raiders write key phrases in small-caps letters
@@ -277,6 +309,19 @@ function evaluate(content) {
     score += 1;
     hasUrl = true;
     reasons.push("link-shortener URL (hides the destination)");
+  }
+  // NOT checked on the collapsed form: removing whitespace glues ordinary
+  // words onto hostnames ("use discord.js v14" -> "usediscord.jsv14") and
+  // fabricates impostor hosts out of innocent sentences.
+  if (hasFakeDiscordHost(lower)) {
+    score += 3;
+    hasUrl = true;
+    reasons.push('host contains "discord" but is not Discord (impersonation domain)');
+  }
+  if (FREEHOST_RE.test(lower) || FREEHOST_RE.test(collapsed)) {
+    score += 1;
+    hasUrl = true;
+    reasons.push("free-hosting page (netlify/vercel/…)");
   }
   if (AUTODELETE_RE.test(phraseForm) || AUTODELETE_RE.test(collapsed)) {
     score += 3;
