@@ -19,7 +19,8 @@ export default function Requests() {
   const [page, setPage] = useState(0);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
-  const [action, setAction] = useState(null); // { type: 'invalidate'|'warn'|'clear'|'approve', request }
+  const [action, setAction] = useState(null); // { type: 'invalidate'|'warn'|'clear'|'approve', request } | { type: 'denyAll' }
+  const [warnedIds, setWarnedIds] = useState(null); // preview for denyAll (null = loading)
   const [reason, setReason] = useState("");
   const [deleteMsgs, setDeleteMsgs] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -42,22 +43,39 @@ export default function Requests() {
     setTimeout(() => setToast(""), 3500);
   };
 
+  const openDenyAll = async () => {
+    setAction({ type: "denyAll" });
+    setWarnedIds(null);
+    try {
+      const d = await api.warnedRequests();
+      setWarnedIds(d.ids);
+    } catch (e) {
+      flash(`Error: ${e.message}`);
+      setAction(null);
+    }
+  };
+
   const runAction = async () => {
     setBusy(true);
     try {
-      if (action.type === "invalidate") await api.invalidate(action.request.id, reason, deleteMsgs);
-      if (action.type === "warn") await api.addWarning(action.request.id, reason);
-      if (action.type === "clear") await api.clearWarnings(action.request.id);
-      if (action.type === "approve") await api.approveCredit(action.request.id);
-      flash(
-        action.type === "invalidate"
-          ? `Request #${action.request.id} invalidated${deleteMsgs ? " and Discord messages deleted" : ""}.`
-          : action.type === "warn"
-            ? `Warning added to #${action.request.id}.`
-            : action.type === "clear"
-              ? `Warnings cleared on #${action.request.id}.`
-              : `Credit approved for #${action.request.id}.`,
-      );
+      let msg;
+      if (action.type === "invalidate") {
+        await api.invalidate(action.request.id, reason, deleteMsgs);
+        msg = `Request #${action.request.id} invalidated${deleteMsgs ? " and Discord messages deleted" : ""}.`;
+      } else if (action.type === "warn") {
+        await api.addWarning(action.request.id, reason);
+        msg = `Warning added to #${action.request.id}.`;
+      } else if (action.type === "clear") {
+        await api.clearWarnings(action.request.id);
+        msg = `Warnings cleared on #${action.request.id}.`;
+      } else if (action.type === "approve") {
+        await api.approveCredit(action.request.id);
+        msg = `Credit approved for #${action.request.id}.`;
+      } else if (action.type === "denyAll") {
+        const r = await api.denyWarned(reason);
+        msg = `Credit denied and warnings cleared on ${r.denied} request(s).`;
+      }
+      flash(msg);
       setAction(null);
       setReason("");
       setDeleteMsgs(false);
@@ -78,18 +96,23 @@ export default function Requests() {
           <h1 className="text-xl font-semibold">Requests</h1>
           <p className="mt-0.5 text-sm text-ink-3">{data ? `${data.total} result(s)` : "Loading…"}</p>
         </div>
-        <div className="relative">
-          <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-3" aria-hidden />
-          <input
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(0);
-            }}
-            placeholder="Search market, user, or #id…"
-            aria-label="Search requests"
-            className="w-72 rounded-lg border border-edge bg-surface py-2 pl-9 pr-3 text-sm outline-none transition-colors focus:border-primary"
-          />
+        <div className="flex items-center gap-2">
+          <Button variant="danger" onClick={openDenyAll} aria-label="Deny credit to all warned under-review requests">
+            <Flag size={14} aria-hidden /> Deny all warned
+          </Button>
+          <div className="relative">
+            <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-3" aria-hidden />
+            <input
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(0);
+              }}
+              placeholder="Search market, user, or #id…"
+              aria-label="Search requests"
+              className="w-72 rounded-lg border border-edge bg-surface py-2 pl-9 pr-3 text-sm outline-none transition-colors focus:border-primary"
+            />
+          </div>
         </div>
       </header>
 
@@ -240,15 +263,17 @@ export default function Requests() {
       {action && (
         <Modal
           title={
-            action.type === "invalidate"
-              ? action.request.status === "under_review"
-                ? `Deny credit for #${action.request.id}`
-                : `Invalidate request #${action.request.id}`
-              : action.type === "warn"
-                ? `Add warning to #${action.request.id}`
-                : action.type === "clear"
-                  ? `Clear warnings on #${action.request.id}`
-                  : `Approve credit for #${action.request.id}`
+            action.type === "denyAll"
+              ? "Deny credit to all warned requests"
+              : action.type === "invalidate"
+                ? action.request.status === "under_review"
+                  ? `Deny credit for #${action.request.id}`
+                  : `Invalidate request #${action.request.id}`
+                : action.type === "warn"
+                  ? `Add warning to #${action.request.id}`
+                  : action.type === "clear"
+                    ? `Clear warnings on #${action.request.id}`
+                    : `Approve credit for #${action.request.id}`
           }
           onClose={() => {
             setAction(null);
@@ -256,8 +281,35 @@ export default function Requests() {
             setDeleteMsgs(false);
           }}
         >
-          <p className="mb-3 text-sm text-ink-2 line-clamp-2">{action.request.market_question}</p>
-          {(action.type === "invalidate" || action.type === "warn") && (
+          {action.request && (
+            <p className="mb-3 text-sm text-ink-2 line-clamp-2">{action.request.market_question}</p>
+          )}
+          {action.type === "denyAll" && (
+            <div className="mb-3 text-sm text-ink-2">
+              {warnedIds === null ? (
+                <p>Looking for warned under-review requests…</p>
+              ) : warnedIds.length === 0 ? (
+                <p>No under-review requests carry community warnings right now — nothing to deny.</p>
+              ) : (
+                <>
+                  <p>
+                    This denies credit on <strong>{warnedIds.length}</strong> under-review request
+                    {warnedIds.length > 1 ? "s" : ""} with community warnings, clears the warnings, and
+                    updates the Discord cards:
+                  </p>
+                  <p className="mt-1.5 font-mono text-xs text-ink-3">
+                    {warnedIds.map((id) => `#${id}`).join(", ")}
+                  </p>
+                  <p className="mt-2 rounded-lg bg-s-incorrect/10 px-3 py-2 text-xs" style={{ color: "var(--color-s-incorrect)" }}>
+                    Each denial counts as a <strong>loss</strong> (settled incorrect) on the user's record.
+                    Pending/proposed requests with warnings are not touched — their warnings are what
+                    sends them to review when they settle.
+                  </p>
+                </>
+              )}
+            </div>
+          )}
+          {(action.type === "invalidate" || action.type === "warn" || (action.type === "denyAll" && warnedIds?.length > 0)) && (
             <>
               <label htmlFor="reason" className="mb-1.5 block text-xs font-medium text-ink-2">
                 Reason (posted to Discord)
@@ -269,7 +321,13 @@ export default function Requests() {
                 rows={3}
                 autoFocus
                 className="w-full rounded-lg border border-edge bg-surface-2 px-3 py-2 text-sm outline-none transition-colors focus:border-primary"
-                placeholder={action.type === "invalidate" ? "Spam, bad faith, duplicate…" : "Why proposers should be careful…"}
+                placeholder={
+                  action.type === "invalidate"
+                    ? "Spam, bad faith, duplicate…"
+                    : action.type === "denyAll"
+                      ? "Requested before the reading was available (P4 risk)…"
+                      : "Why proposers should be careful…"
+                }
               />
             </>
           )}
@@ -310,20 +368,25 @@ export default function Requests() {
               Cancel
             </Button>
             <Button
-              variant={action.type === "invalidate" ? "danger" : "primary"}
+              variant={["invalidate", "denyAll"].includes(action.type) ? "danger" : "primary"}
               loading={busy}
-              disabled={(action.type === "invalidate" || action.type === "warn") && !reason.trim()}
+              disabled={
+                (["invalidate", "warn", "denyAll"].includes(action.type) && !reason.trim()) ||
+                (action.type === "denyAll" && !(warnedIds?.length > 0))
+              }
               onClick={runAction}
             >
-              {action.type === "invalidate"
-                ? action.request.status === "under_review"
-                  ? "Deny credit"
-                  : "Invalidate"
-                : action.type === "warn"
-                  ? "Add warning"
-                  : action.type === "clear"
-                    ? "Clear warnings"
-                    : "Approve credit"}
+              {action.type === "denyAll"
+                ? `Deny ${warnedIds?.length || 0} credit${warnedIds?.length === 1 ? "" : "s"} + clear warnings`
+                : action.type === "invalidate"
+                  ? action.request.status === "under_review"
+                    ? "Deny credit"
+                    : "Invalidate"
+                  : action.type === "warn"
+                    ? "Add warning"
+                    : action.type === "clear"
+                      ? "Clear warnings"
+                      : "Approve credit"}
             </Button>
           </div>
         </Modal>

@@ -30,6 +30,9 @@ export const api = {
   addWarning: (id, reason) =>
     request(`/api/requests/${id}/warnings`, { method: "POST", body: { reason } }),
   clearWarnings: (id) => request(`/api/requests/${id}/warnings`, { method: "DELETE" }),
+  warnedRequests: () => request("/api/requests/warned"),
+  denyWarned: (reason) =>
+    request("/api/requests/deny-warned", { method: "POST", body: { reason } }),
   leaderboard: () => request("/api/leaderboard"),
   whitelistBatch: () => request("/api/whitelist/batch"),
   whitelistSync: () => request("/api/whitelist/sync", { method: "POST" }),

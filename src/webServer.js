@@ -294,6 +294,57 @@ function start(client) {
     }
   });
 
+  // Bulk deny: every under-review request that carries community warnings.
+  // Pending/proposed requests are deliberately NOT touched — a pre-proposal
+  // warning is what routes a correct settlement to under_review in the first
+  // place; clearing it early would silently auto-credit the request.
+  const WARNED_UNDER_REVIEW_SQL = `
+    SELECT r.id FROM proposal_requests r
+    WHERE r.status = 'under_review'
+      AND EXISTS (SELECT 1 FROM request_reports rr WHERE rr.request_id = r.id)
+    ORDER BY r.id`;
+
+  app.get("/api/requests/warned", requireAuth, async (req, res, next) => {
+    try {
+      const rows = await db.query(WARNED_UNDER_REVIEW_SQL);
+      res.json({ ids: rows.rows.map((r) => r.id) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/requests/deny-warned", requireAuth, async (req, res, next) => {
+    try {
+      const reason = String(req.body?.reason || "").trim();
+      if (!reason) return res.status(400).json({ error: "Reason is required." });
+      const rows = await db.query(WARNED_UNDER_REVIEW_SQL);
+      const denied = [];
+      for (const { id } of rows.rows) {
+        await pr.denyCredit(id, reason);
+        // clearReports returns the fresh row (credit_denied, no warnings)
+        const updated = await pr.clearReports(id);
+        denied.push(id);
+        try {
+          const { editRequestMessage } = require("./watcher");
+          await editRequestMessage(client, updated);
+        } catch (err) {
+          console.warn(`[Web] Card sync failed for #${id}:`, err.message);
+        }
+      }
+      if (denied.length) {
+        try {
+          const { refreshDashboard } = require("./watcher");
+          await refreshDashboard(client);
+        } catch (err) {
+          console.warn("[Web] Board refresh failed:", err.message);
+        }
+      }
+      res.json({ ok: true, denied: denied.length, ids: denied });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get("/api/leaderboard", requireAuth, async (req, res, next) => {
     try {
       const leaderboard = await pr.getLeaderboard(500);
