@@ -108,6 +108,18 @@ const adminCommand = new SlashCommandBuilder()
   )
   .addSubcommand((sub) =>
     sub
+      .setName("pause")
+      .setDescription("Pause/resume new requests and wallet changes (maintenance mode).")
+      .addStringOption((opt) =>
+        opt
+          .setName("state")
+          .setDescription("on = paused (maintenance), off = back to normal.")
+          .addChoices({ name: "on", value: "on" }, { name: "off", value: "off" })
+          .setRequired(true),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub
       .setName("set_credit_window")
       .setDescription("Hours a request has to be proposed before it expires.")
       .addIntegerOption((opt) =>

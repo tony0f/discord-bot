@@ -77,6 +77,31 @@ function dbDisabledReply(interaction) {
   });
 }
 
+// Maintenance pause (settings key pr_paused, toggled via /pr-admin pause).
+// Blocks ONLY new requests and wallet changes; stats, leaderboard, the
+// requests board, reports and the watcher (tracking/settling existing
+// requests) keep working.
+async function isPaused() {
+  if (!db.isEnabled()) return false;
+  try {
+    const settings = await db.getSettings();
+    return String(settings.pr_paused || "") === "true";
+  } catch {
+    return false;
+  }
+}
+
+function pausedReply(interaction) {
+  return interaction.reply({
+    content:
+      "⏸️ **Proposal Requests is paused for maintenance until further notice.**\n" +
+      "New requests and wallet changes are temporarily disabled. " +
+      "Your active requests keep being tracked and settled normally, and " +
+      "**Active requests**, **Report**, **My stats** and **Leaderboard** still work.",
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
 function withTimeout(promise, ms) {
   return Promise.race([
     promise,
@@ -916,11 +941,24 @@ async function handleAdmin(interaction) {
 
   const sub = interaction.options.getSubcommand();
 
+  if (sub === "pause") {
+    const state = interaction.options.getString("state");
+    await db.setSetting("pr_paused", state === "on" ? "true" : "false");
+    return interaction.reply({
+      content:
+        state === "on"
+          ? "⏸️ **Proposal Requests paused.** New requests and wallet changes are blocked with a maintenance notice. Active requests keep being tracked, and stats/leaderboard/board/report still work. Resume with `/pr-admin pause state:off`."
+          : "▶️ **Proposal Requests resumed.** New requests and wallet changes are accepted again.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
   if (sub === "view_settings") {
     const settings = await db.getSettings();
     return interaction.reply({
       content:
         `**Proposal-requests settings**\n` +
+        `- Paused for maintenance: **${String(settings.pr_paused) === "true" ? "YES ⏸️" : "no"}**\n` +
         `- Credit window: **${settings.credit_window_hours}h**\n` +
         `- Max active requests per user: **${settings.max_active_per_user}**\n` +
         `- Daily request limit per user: **${settings.daily_request_limit}**\n` +
@@ -1091,6 +1129,7 @@ async function handleInteraction(interaction) {
 
       if (commandName === "request") {
         if (!db.isEnabled()) return dbDisabledReply(interaction);
+        if (await isPaused()) return pausedReply(interaction);
         return handleRequestCommand(interaction);
       }
       if (commandName === "mystats") {
@@ -1111,6 +1150,7 @@ async function handleInteraction(interaction) {
       }
       if (commandName === "mywallet") {
         if (!db.isEnabled()) return dbDisabledReply(interaction);
+        if (await isPaused()) return pausedReply(interaction);
         return handleMyWallet(interaction);
       }
       if (commandName === "pr-admin") {
@@ -1135,6 +1175,7 @@ async function handleInteraction(interaction) {
 
     if (interaction.isButton()) {
       if (interaction.customId.startsWith(COMBO_GO_PREFIX)) {
+        if (await isPaused()) return pausedReply(interaction);
         return handleComboContinue(interaction);
       }
       if (interaction.customId.startsWith(COMBO_CANCEL_PREFIX)) {
@@ -1142,6 +1183,7 @@ async function handleInteraction(interaction) {
       }
       if (interaction.customId === WELCOME_NEW_ID) {
         if (!db.isEnabled()) return dbDisabledReply(interaction);
+        if (await isPaused()) return pausedReply(interaction);
         return interaction.showModal(buildWelcomeLinkModal(interaction.id));
       }
       if (interaction.customId === WELCOME_LIST_ID) {
@@ -1162,6 +1204,7 @@ async function handleInteraction(interaction) {
       }
       if (interaction.customId === WELCOME_WALLET_ID) {
         if (!db.isEnabled()) return dbDisabledReply(interaction);
+        if (await isPaused()) return pausedReply(interaction);
         return interaction.showModal(buildWalletModal());
       }
       return;
@@ -1170,15 +1213,18 @@ async function handleInteraction(interaction) {
     if (interaction.isModalSubmit()) {
       if (!db.isEnabled()) return dbDisabledReply(interaction);
       if (interaction.customId.startsWith(WELCOME_LINK_MODAL_PREFIX)) {
+        if (await isPaused()) return pausedReply(interaction);
         return handleWelcomeLinkSubmit(interaction);
       }
       if (interaction.customId.startsWith(WELCOME_REPORT_MODAL_PREFIX)) {
         return handleWelcomeReportSubmit(interaction);
       }
       if (interaction.customId.startsWith(COMBO_MODAL_PREFIX)) {
+        if (await isPaused()) return pausedReply(interaction);
         return handleComboModalSubmit(interaction);
       }
       if (interaction.customId === WALLET_MODAL_ID) {
+        if (await isPaused()) return pausedReply(interaction);
         return saveWalletReply(interaction, interaction.fields.getTextInputValue("wallet"));
       }
     }
