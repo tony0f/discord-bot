@@ -89,6 +89,25 @@ function hasFakeDiscordHost(s) {
     return !DISCORD_OK_HOSTS.some((ok) => host === ok || host.endsWith("." + ok));
   });
 }
+// Raw public-IP links ("http://64.40.8.134/discordhelp" — Dec 26): no legit
+// chat message links to a bare IP address. Private/loopback ranges are exempt
+// because devs paste localhost/LAN addresses in the dev channels.
+function hasPublicIpLink(s) {
+  for (const m of s.matchAll(/(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?::\d+)?\/\S/g)) {
+    const octets = m[1].split(".").map(Number);
+    if (octets.some((o) => o > 255)) continue; // not an IP (e.g. "2026.12.26.1/…")
+    const [a, b] = octets;
+    const priv =
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 169 && b === 254);
+    if (!priv) return true;
+  }
+  return false;
+}
 // "This message will auto-delete in few seconds" — pure scam signature, no
 // legit message ever announces its own deletion.
 const AUTODELETE_RE = /auto[\s_.−–—-]*delete|delete[sd]?\s+(?:itself|automatically)/i;
@@ -127,6 +146,8 @@ const BAIT_PHRASES = [
   "click on the link",
   "click the link",
   "post your question",
+  "submit your question",
+  "issues below",
   "support system",
 ];
 
@@ -322,6 +343,11 @@ function evaluate(content) {
     score += 1;
     hasUrl = true;
     reasons.push("free-hosting page (netlify/vercel/…)");
+  }
+  if (hasPublicIpLink(lower) || hasPublicIpLink(collapsed)) {
+    score += 3;
+    hasUrl = true;
+    reasons.push("link to a raw IP address (no domain — phishing host)");
   }
   if (AUTODELETE_RE.test(phraseForm) || AUTODELETE_RE.test(collapsed)) {
     score += 3;
