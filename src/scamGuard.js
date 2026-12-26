@@ -736,17 +736,20 @@ async function processAuditEntry(client, guild, cfg, embed) {
   const origMessageId = embed.footer?.text?.match(/Message ID:\s*(\d+)/)?.[1] || null;
   if (await wasAlreadyLogged(origMessageId)) return; // live guard already handled it
 
+  // A deleted account can't be fetched — that's no reason to skip: scammers
+  // delete their accounts (or get them terminated) right after the raid.
   const user = await client.users.fetch(userId).catch(() => null);
-  if (!user || user.bot) return;
+  if (user?.bot) return;
   if (ADMIN_USER_IDS.includes(userId)) return;
   const member = await guild.members.fetch(userId).catch(() => null);
   if (member?.permissions?.has(PermissionsBitField.Flags.ManageMessages)) return;
   if (member?.roles?.cache?.has(RISK_LABS_ROLE_ID)) return;
 
   const { score, reasons, hasUrl } = evaluate(content);
+  const username = user?.username || "unknown (account deleted)";
   let total = score;
   if (score >= 2 && hasUrl) {
-    if (Date.now() - user.createdTimestamp < 30 * 24 * 60 * 60 * 1000) {
+    if (user && Date.now() - user.createdTimestamp < 30 * 24 * 60 * 60 * 1000) {
       total += 1;
       reasons.push("account younger than 30 days");
     }
@@ -754,7 +757,10 @@ async function processAuditEntry(client, guild, cfg, embed) {
       total += 1;
       reasons.push("joined the server less than 14 days ago");
     }
-    if (!member) {
+    if (!user) {
+      total += 2;
+      reasons.push("the account no longer exists (deleted/terminated)");
+    } else if (!member) {
       total += 1;
       reasons.push("already left the server or was banned");
     }
@@ -783,7 +789,7 @@ async function processAuditEntry(client, guild, cfg, embed) {
         : "None (monitor mode) · marked as repeat offender";
     await postAuditEmbed(client, "miss", {
       userId,
-      username: user.username,
+      username,
       channelId,
       origMessageId,
       content,
@@ -794,7 +800,7 @@ async function processAuditEntry(client, guild, cfg, embed) {
     });
     await logToDb([
       userId,
-      user.tag || user.username,
+      user?.tag || username,
       channelId,
       origMessageId,
       truncate(content, 2000),
@@ -802,11 +808,11 @@ async function processAuditEntry(client, guild, cfg, embed) {
       total,
       `audit-log: ${action}`,
     ]);
-    console.log(`${logPrefix} audit-log miss by ${user.username} in ${channelId} (score ${total})`);
+    console.log(`${logPrefix} audit-log miss by ${username} in ${channelId} (score ${total})`);
   } else if (total >= 2 && hasUrl) {
     await postAuditEmbed(client, "near", {
       userId,
-      username: user.username,
+      username,
       channelId,
       origMessageId,
       content,
