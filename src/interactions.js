@@ -182,10 +182,15 @@ function buildComboComponents(sessionId, combos) {
 // ---------------------------------------------------------------------------
 let lastWelcomeId = null;
 let repostingWelcome = false;
+const WELCOME_TITLE = "📋 Proposal Requests — start here";
+
+function isWelcomeMessage(client, message) {
+  return message.author?.id === client.user?.id && message.embeds?.[0]?.title === WELCOME_TITLE;
+}
 
 function buildWelcomePayload() {
   const embed = new EmbedBuilder()
-    .setTitle("📋 Proposal Requests — start here")
+    .setTitle(WELCOME_TITLE)
     .setColor(0x3b82f6)
     .setDescription(
       [
@@ -226,16 +231,29 @@ async function ensureWelcomeMessage(client) {
   try {
     const channel = await client.channels.fetch(PROPOSAL_BOT_CHANNEL_ID).catch(() => null);
     if (!channel) return;
-    const settings = await db.getSettings();
-    const existingId = settings.bot_channel_welcome_id;
-    if (existingId) {
-      const existing = await channel.messages.fetch(existingId).catch(() => null);
-      if (existing) {
-        lastWelcomeId = existing.id;
-        // Refresh content in place so copy changes deploy without reposting
-        await existing.edit(buildWelcomePayload()).catch(() => {});
-        return;
-      }
+    // Railway deploys overlap (old + new instance run side by side for a
+    // moment) and each process tracks the welcome id in memory, so restarts
+    // can leave duplicate welcome copies behind. Sweep the channel: keep the
+    // newest copy, delete the rest.
+    const recent = await channel.messages.fetch({ limit: 50 }).catch(() => null);
+    let existing = null;
+    if (recent) {
+      const copies = [...recent.values()]
+        .filter((m) => isWelcomeMessage(client, m))
+        .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+      existing = copies[0] || null;
+      for (const dup of copies.slice(1)) await dup.delete().catch(() => {});
+    } else {
+      const settings = await db.getSettings();
+      const existingId = settings.bot_channel_welcome_id;
+      if (existingId) existing = await channel.messages.fetch(existingId).catch(() => null);
+    }
+    if (existing) {
+      lastWelcomeId = existing.id;
+      // Refresh content in place so copy changes deploy without reposting
+      await existing.edit(buildWelcomePayload()).catch(() => {});
+      await db.setSetting("bot_channel_welcome_id", existing.id);
+      return;
     }
     const sent = await channel.send(buildWelcomePayload());
     lastWelcomeId = sent.id;
@@ -251,6 +269,16 @@ async function ensureWelcomeMessage(client) {
 async function keepWelcomeLast(client, message) {
   if (message.channelId !== PROPOSAL_BOT_CHANNEL_ID) return;
   if (message.id === lastWelcomeId) return;
+  // A welcome we (or a parallel instance during a deploy overlap) just posted
+  // is not a reason to repost — adopt it and drop our older copy instead.
+  // Without this, two overlapping instances ping-pong welcome posts.
+  if (isWelcomeMessage(client, message)) {
+    if (lastWelcomeId && lastWelcomeId !== message.id) {
+      await message.channel.messages.delete(lastWelcomeId).catch(() => {});
+    }
+    lastWelcomeId = message.id;
+    return;
+  }
   if (repostingWelcome || !db.isEnabled()) return;
   repostingWelcome = true;
   try {
